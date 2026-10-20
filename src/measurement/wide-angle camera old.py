@@ -4,7 +4,7 @@ import time
 
 # --- 配置参数 ---
 CHESSBOARD_SIZE = (9, 6)  # 棋盘格内部角点数 (列, 行)
-SQUARE_SIZE_MM = 23       # 单个棋盘格的物理尺寸（毫米），用于真实世界尺度，可选
+SQUARE_SIZE_MM = 150       # 单个棋盘格的物理尺寸（毫米），用于真实世界尺度，可选
 MIN_IMAGES = 10           # 建议的最小图像数量
 
 # 终止标准
