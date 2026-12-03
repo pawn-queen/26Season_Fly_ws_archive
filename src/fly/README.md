@@ -1,7 +1,7 @@
 # 说明
 感谢上赛季的开源
 这是26赛季仿真控制代码的存档.<br>
-运行的主程序为`sim`文件夹中的`0707.py`
+默认主程序为 `sim/0707.py`。复现实机任务逻辑的仿真入口为 `0821auto.py`。
 ## 这个ros2包的名称为control
 ```bash
 ros2 run control test
@@ -10,9 +10,9 @@ ros2 run control test
 在`setup.py`中，设置的程序入口名称为`test`,你可以自行更改。<br>
 程序运行的视觉模型文件是`models`下的`26n_0807_bright_needle.pt`，由 control 和 detect 各自的包安装目录加载；后续如果有需要可自行训练其他模型。<br>
 
-## 同步实机主逻辑后的仿真启动
+## 两种仿真入口
 
-`sim/0707.py` 与 `0821auto.py` 使用相同的平滑转场和目标锚点策略，仿真继续从 ROS 图像话题 `/camera` 获取画面，检测节点使用 `/camera` 和 `/depth_camera`。启动入口仍为 `ros2 run control test`，无需切换到实机相机或 TensorRT 模型。
+`ros2 run control test` 启动旧流程。`./scripts/sim_stack.sh start --profile jetson` 通过 `ros2 run control test_jetson` 启动 `0821auto.py`，使用 Jetson `a5976be` 的任务决策以及 `0707.py` 的仿真场景参数、画面和虚拟投水评估。两种模式均接收 Gazebo 图像和深度，并使用 `.pt` 模型。
 
 修改共享控制模块后，在工作空间重新编译并加载环境：
 
@@ -23,20 +23,20 @@ colcon build --packages-select control detect --symlink-install
 source install/setup.bash
 ```
 
-本机需要已配置 PX4 1.17、Gazebo Harmonic、`tmux` 和 `MicroXRCEAgent`；`bridge.sh` 使用工作空间配置的 Harmonic bridge。一键脚本默认启动 `make px4_sitl gz_x500_depth`、UDP 8888 Agent、相机桥接、检测节点和控制节点：
+按工作空间 README 准备 PX4 1.17、Gazebo Harmonic、`tmux` 和 Agent v2.4.2。一键脚本默认使用 `gz_x500_depth` 和 UDP 8888。
 
 ```bash
 ./scripts/sim_stack.sh start --control-headless --detect-show-image false
 ```
 
-平滑转场默认关闭；显式传入 `true` 后，飞向投放区和侦察区时使用平滑位置设定点：
+下面的参数说明针对默认的 `0707.py` 流程。平滑转场默认关闭。传入 `true` 后，飞向投放区和侦察区时使用平滑位置设定点。
 
 ```bash
 CONTROL_ARGS="--enable-smooth-transit true --target-anchor-mode max-confidence" \
   ./scripts/sim_stack.sh start --control-headless --detect-show-image false
 ```
 
-`--target-anchor-mode` 支持 `max-confidence`（默认，选择有效观测中置信度最高的单个坐标）和 `top25`（取有效观测中置信度最高的 25%，计算各坐标分量的中位数）。两种策略均使用 4 秒滚动窗口、首次锁定置信度 0.8、锚点距离门限 0.6 米，并在新观测中断后最多保留锚点 2.5 秒；更高置信度观测的重锚规则与实机一致。
+`--target-anchor-mode` 支持 `max-confidence`（默认，选择有效观测中置信度最高的单个坐标）和 `top25`（取有效观测中置信度最高的 25%，计算各坐标分量的中位数）。两种策略均使用 4 秒滚动窗口、首次锁定置信度 0.8、锚点距离门限 0.6 米，并在新观测中断后最多保留锚点 2.5 秒。
 
 仿真保留适合当前场景的默认参数：向投放区前进 3 米、投放后向侦察区前进 7 米、起飞高度相对初始位置为 -2.8 米、投放区搜索高度为 -5.5 米、侦察搜索高度为 -5.0 米（NED 向下为正）。首次和二次对准超时分别为 15/10 秒；实机保留 12/8 秒。
 

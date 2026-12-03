@@ -2,6 +2,8 @@ import warnings
 warnings.simplefilter('ignore', category=FutureWarning)
 
 import rclpy
+from rclpy.clock import JumpThreshold
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
@@ -23,9 +25,25 @@ from detect.target_selection import (
     align_depth_to_color,
     choose_highest_confidence_candidate,
     depth_scale_for_encoding,
+    gazebo_image_pair_error,
     image_timestamps_within_skew,
+    source_stamp_nanoseconds,
     source_timestamp_matches_node_clock,
 )
+
+
+class GazeboImageSubscriber(message_filters.Subscriber):
+    """Reject malformed timestamps before the ROS image synchronizer sees them."""
+
+    def callback(self, msg):
+        if source_stamp_nanoseconds(msg.header.stamp) is None:
+            self.node.get_logger().warn(
+                'Discarding Gazebo image with a zero or invalid timestamp.',
+                throttle_duration_sec=2,
+            )
+            return
+        super().callback(msg)
+
 
 class YOLOv5ROS2(Node):
     def __init__(self): # <<< MODIFIED:  def init -> def __init__ (这是Python类的标准构造函数名)
@@ -63,6 +81,8 @@ class YOLOv5ROS2(Node):
         self.declare_parameter('enable_detection_log', True)
         self.declare_parameter('detection_log_dir', '~/flylogs/detection_eval')
         self.declare_parameter('max_rgb_depth_skew', 0.04)
+        self.declare_parameter('jetson_profile', False)
+        self.declare_parameter('max_observation_age', 1.2)
         self.declare_parameter(
             'color_fx',
             float(320.0 / np.tan(1.204 / 2.0)),
@@ -115,6 +135,16 @@ class YOLOv5ROS2(Node):
         self.max_rgb_depth_skew = self.get_parameter(
             'max_rgb_depth_skew'
         ).get_parameter_value().double_value
+        self.jetson_profile = self.get_parameter('jetson_profile').value
+        if self.jetson_profile:
+            if not self.get_parameter('use_sim_time').value:
+                raise ValueError('jetson_profile requires use_sim_time:=true')
+            max_observation_age = self.get_parameter('max_observation_age').value
+            if not np.isfinite(max_observation_age) or max_observation_age < 1e-9:
+                raise ValueError('max_observation_age must be positive')
+            self.max_observation_age_ns = int(max_observation_age * 1e9)
+            self.last_gazebo_image_stamps = None
+        self.clock_jump_handle = None
         if not (0.0 < self.roi_scale <= 1.0):
             self.get_logger().warn("roi_scale must be between 0 and 1. Defaulting to 0.5")
             self.roi_scale = 0.5
@@ -214,8 +244,9 @@ class YOLOv5ROS2(Node):
         self.bridge = CvBridge()
 
         # --- 消息同步 ---
-        color_sub = message_filters.Subscriber(self, Image, color_topic, qos_profile=qos_profile_sensor_data)
-        depth_sub = message_filters.Subscriber(self, Image, depth_topic, qos_profile=qos_profile_sensor_data)
+        subscriber = GazeboImageSubscriber if self.jetson_profile else message_filters.Subscriber
+        color_sub = subscriber(self, Image, color_topic, qos_profile=qos_profile_sensor_data)
+        depth_sub = subscriber(self, Image, depth_topic, qos_profile=qos_profile_sensor_data)
         self.ts = message_filters.ApproximateTimeSynchronizer(
             [color_sub, depth_sub],
             queue_size=10,
@@ -239,10 +270,13 @@ class YOLOv5ROS2(Node):
         else:
             self.get_logger().info('RGB video recording is DISABLED.')
         self.get_logger().info(f"Detection ROI is set to the central {self.roi_scale*100}% of the image.")
-        self.get_logger().info(
-            "Full-frame highest-confidence reacquisition is %s."
-            % ("ENABLED" if self.allow_full_frame_reacquisition else "DISABLED")
-        )
+        if self.jetson_profile:
+            self.get_logger().info('Using full-frame class 0 selection and Gazebo source time.')
+        else:
+            self.get_logger().info(
+                "Full-frame highest-confidence reacquisition is %s."
+                % ("ENABLED" if self.allow_full_frame_reacquisition else "DISABLED")
+            )
         self.get_logger().info(
             "RGB/depth registration enabled: max skew=%.3fs, t_depth_in_color=%s"
             % (
@@ -253,11 +287,18 @@ class YOLOv5ROS2(Node):
 
         # <<< ADDED: 为 2Hz 发布频率限制做准备 >>>
         self.publish_period = 1.0 / 2.0  # 2 Hz 的周期为 0.5 秒
-        self.last_publish_time = self.get_clock().now()
+        self.last_publish_time = None if self.jetson_profile else self.get_clock().now()
+        if self.jetson_profile:
+            self.clock_jump_handle = self.get_clock().create_jump_callback(
+                JumpThreshold(min_forward=None, min_backward=Duration(nanoseconds=-1)),
+                post_callback=self._reset_gazebo_timing,
+            )
         self.get_logger().info(f"Publisher frequency is limited to {1.0/self.publish_period:.1f} Hz.")
 
     def destroy_node(self):
         self.get_logger().info("Node is shutting down, attempting to clean up...")
+        if self.clock_jump_handle is not None:
+            self.clock_jump_handle.unregister()
         if self.video_writer is not None:
             self.get_logger().info("Releasing video writer...")
             self.video_writer.release()
@@ -294,18 +335,45 @@ class YOLOv5ROS2(Node):
         # ... (此部分代码不变)
         pass
 
+    def _reset_gazebo_timing(self, _time_jump):
+        self.last_gazebo_image_stamps = None
+        self.last_publish_time = None
+        # Clock and image callbacks run on the same executor thread.
+        for queue in self.ts.queues:
+            queue.clear()
+
+    def _gazebo_pair_error(self, stamps_ns, now, previous_stamps_ns=None):
+        if not self.get_clock().ros_time_is_active:
+            return 'simulation time is disabled'
+        return gazebo_image_pair_error(
+            stamps_ns, now.nanoseconds, self.max_observation_age_ns,
+            int(self.max_rgb_depth_skew * 1e9), previous_stamps_ns,
+        )
+
+    def _log_gazebo_time_rejection(self, reason):
+        self.get_logger().warn(
+            f'Discarding Gazebo observation: {reason}', throttle_duration_sec=2,
+        )
+
     def synced_callback(self, color_msg, depth_msg):
-        color_stamp_s = (
-            float(color_msg.header.stamp.sec)
-            + float(color_msg.header.stamp.nanosec) / 1e9
-        )
-        depth_stamp_s = (
-            float(depth_msg.header.stamp.sec)
-            + float(depth_msg.header.stamp.nanosec) / 1e9
-        )
-        if not image_timestamps_within_skew(
-            color_stamp_s,
-            depth_stamp_s,
+        current_time = self.get_clock().now()
+        color_stamp = color_msg.header.stamp
+        depth_stamp = depth_msg.header.stamp
+        gazebo_image_stamps = None
+        if self.jetson_profile:
+            gazebo_image_stamps = (
+                source_stamp_nanoseconds(color_stamp),
+                source_stamp_nanoseconds(depth_stamp),
+            )
+            reason = self._gazebo_pair_error(
+                gazebo_image_stamps, current_time, self.last_gazebo_image_stamps,
+            )
+            if reason:
+                self._log_gazebo_time_rejection(reason)
+                return
+        elif not image_timestamps_within_skew(
+            color_stamp.sec + color_stamp.nanosec / 1e9,
+            depth_stamp.sec + depth_stamp.nanosec / 1e9,
             self.max_rgb_depth_skew,
         ):
             self.get_logger().warn(
@@ -315,13 +383,10 @@ class YOLOv5ROS2(Node):
             )
             return
 
-        # <<< MODIFIED: 检查是否达到了发布频率 >>>
-        current_time = self.get_clock().now()
-        elapsed_time = (current_time - self.last_publish_time).nanoseconds / 1e9
-        if elapsed_time < self.publish_period:
-            return  # 如果时间未到，则直接返回，不处理这一帧
-
-        # 如果时间到了，更新上一次发布的时间戳
+        if self.last_publish_time is not None:
+            elapsed_time = (current_time - self.last_publish_time).nanoseconds / 1e9
+            if elapsed_time < self.publish_period:
+                return
         self.last_publish_time = current_time
 
         if not self.intrinsics_received:
@@ -331,11 +396,17 @@ class YOLOv5ROS2(Node):
         try:
             color_image = self.bridge.imgmsg_to_cv2(color_msg, desired_encoding='bgr8')
             depth_image = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='passthrough')
+            if self.jetson_profile:
+                self.last_gazebo_image_stamps = gazebo_image_stamps
+                header = Header(stamp=color_stamp, frame_id=TARGET_OBSERVATION_FRAME_ID)
+            else:
+                header = self._pose_matching_header(color_msg.header, current_time)
             self.process_images(
                 color_image,
                 depth_image,
                 depth_msg.encoding,
-                self._pose_matching_header(color_msg.header, current_time),
+                header,
+                gazebo_image_stamps=gazebo_image_stamps,
             )
         except Exception as e:
             self.get_logger().error(f"Failed to process synced images: {e}")
@@ -376,6 +447,8 @@ class YOLOv5ROS2(Node):
         depth_image,
         depth_encoding='',
         observation_header=None,
+        *,
+        gazebo_image_stamps=None,
     ):
         # ... (此方法内的所有代码都不需要改变)
         self.frame_index += 1
@@ -480,13 +553,17 @@ class YOLOv5ROS2(Node):
 
         selected = choose_highest_confidence_candidate(
             candidates,
-            allow_outside_roi=self.allow_full_frame_reacquisition,
+            allow_outside_roi=self.jetson_profile or self.allow_full_frame_reacquisition,
+            required_class_id=0 if self.jetson_profile else None,
+            prefer_roi=not self.jetson_profile,
         )
 
         if selected is None and candidates:
-            self.get_logger().warn(
-                "Detections were present, but none had valid depth in the allowed search area."
+            message = (
+                'No class 0 detection had valid registered depth.' if self.jetson_profile
+                else 'Detections were present, but none had valid depth in the allowed search area.'
             )
+            self.get_logger().warn(message)
 
         for candidate in candidates:
             x1, y1, x2, y2 = candidate['box']
@@ -532,15 +609,17 @@ class YOLOv5ROS2(Node):
                     candidate['center_y'],
                     candidate['depth_m'],
                 )
-                self.process_and_publish(
+                published = self.process_and_publish(
                     X,
                     Y,
                     Z,
                     candidate['confidence'],
                     observation_header,
+                    gazebo_image_stamps=gazebo_image_stamps,
                 )
-                published = True
-                location = "inside ROI" if candidate['in_roi'] else "outside ROI (reacquired)"
+                location = 'inside ROI' if candidate['in_roi'] else 'outside ROI'
+                if not self.jetson_profile and not candidate['in_roi']:
+                    location += ' (reacquired)'
                 self.get_logger().info(
                     "Selected highest-confidence target %d: conf=%.3f, %s, "
                     "pixel=(%d,%d), depth=%.3fm"
@@ -603,7 +682,17 @@ class YOLOv5ROS2(Node):
         Z = depth
         return X, Y, Z
 
-    def process_and_publish(self, X, Y, Z, confidence, observation_header=None):
+    def process_and_publish(
+        self, X, Y, Z, confidence, observation_header=None, *, gazebo_image_stamps=None,
+    ):
+        if self.jetson_profile:
+            if observation_header is None or gazebo_image_stamps is None:
+                self._log_gazebo_time_rejection('verified image timestamps are unavailable')
+                return False
+            reason = self._gazebo_pair_error(gazebo_image_stamps, self.get_clock().now())
+            if reason:
+                self._log_gazebo_time_rejection(reason)
+                return False
         observation_msg = PointCloud()
         if observation_header is None:
             observation_msg.header.stamp = self.get_clock().now().to_msg()
@@ -623,6 +712,7 @@ class YOLOv5ROS2(Node):
             'Published Target: X=%.3f, Y=%.3f, Z=%.3f, confidence=%.3f'
             % (X, Y, Z, confidence)
         )
+        return True
 
 def main(args=None):
     rclpy.init(args=args)
@@ -633,7 +723,7 @@ def main(args=None):
         node.get_logger().info('KeyboardInterrupt received, shutting down.')
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 if __name__ == '__main__': # <<< MODIFIED: name -> __name__, main -> '__main__'
     main()

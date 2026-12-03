@@ -160,15 +160,17 @@ def test_alignment_timeout_defaults_allow_environment_tuning(
     assert defaults['--second-align-maxtime'] == second_timeout
 
 
-@pytest.mark.parametrize('relative_path', ['0821auto.py', 'sim/0707.py'])
 @pytest.mark.parametrize(
-    'option, expected_choices, expected_default',
+    'relative_path, option, expected_choices, expected_default',
     [
-        ('--enable-smooth-transit', ('true', 'false'), 'false'),
-        ('--target-anchor-mode', ('max-confidence', 'top25'), 'max-confidence'),
+        ('0821auto.py', '--enable-smooth-transit', ('true', 'false'), 'false'),
+        ('sim/0707.py', '--enable-smooth-transit', ('true', 'false'), 'false'),
+        ('0821auto.py', '--target-anchor-mode', ('max-confidence', 'top25', 'newest'), 'max-confidence'),
+        ('sim/0707.py', '--target-anchor-mode', ('max-confidence', 'top25'), 'max-confidence'),
+        ('0821auto.py', '--lock-enabled', ('true', 'false'), 'false'),
     ],
 )
-def test_transit_and_anchor_options_share_cli_contract(
+def test_transit_and_anchor_options_match_profile(
     relative_path, option, expected_choices, expected_default
 ):
     tree = ast.parse((CONTROL_DIR / relative_path).read_text(encoding='utf-8'))

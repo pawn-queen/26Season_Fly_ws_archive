@@ -5,7 +5,7 @@ from collections import deque
 import time
 
 class DronePositionChecker:
-    def __init__(self, logger_func, tolerance=0.17, duration=3.0):
+    def __init__(self, logger_func, tolerance=0.17, duration=3.0, time_func=None):
         """
         初始化无人机位置检查器。
         :param logger_func: 日志记录函数。
@@ -15,6 +15,7 @@ class DronePositionChecker:
         self.logger_func = logger_func
         self.tolerance = tolerance
         self.duration = duration
+        self.time_func = time_func
         self.positions = deque()  # 用于存储最近位置和时间戳
         self.log_counter = 0
 
@@ -23,7 +24,9 @@ class DronePositionChecker:
         更新无人机的当前位置。
         :param position: 位置元组 (x, y, z)。
         """
-        current_time = time.time()
+        current_time = time.time() if self.time_func is None else self.time_func()
+        if self.time_func is not None and self.positions and current_time < self.positions[-1][1]:
+            self.positions.clear()
         self.positions.append((position, current_time))
 
         # 移除超出时间窗口的旧数据

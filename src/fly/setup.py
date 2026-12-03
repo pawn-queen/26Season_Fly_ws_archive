@@ -24,6 +24,7 @@ setup(
     entry_points={
         'console_scripts': [
             'test = control.sim.0707:main',
+            'test_jetson = control.0821auto:main',
         ],
     },
 )

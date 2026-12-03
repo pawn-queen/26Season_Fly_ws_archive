@@ -49,27 +49,33 @@ ros2 run detect test
 ros2 run control test
 ```
 
-## 一键启动仿真栈(额，假如确保不了文件路径就算了，26Season_Fly_ws_archive和PX4-1.17.0-2026_Season均在uav这个文件夹底下)
+## 一键启动 PX4 v1.17 仿真
 
-仓库提供了 `scripts/sim_stack.sh`，用于在一个 `tmux` 会话中启动完整仿真链路：
+`scripts/sim_stack.sh` 在一个 `tmux` 会话中启动 PX4 Gazebo、Micro XRCE-DDS Agent、Harmonic 相机桥接、检测和控制。默认使用工作空间相邻的 `PX4-1.17.0-2026_Season`。
 
-1. PX4 Gazebo 仿真；
-2. Micro XRCE-DDS Agent；
-3. `ros_gz_bridge` 桥接；
-4. `detect` 视觉检测节点；
-5. `control` 飞控任务节点。
+首次启动前，在未激活 Conda 的终端使用 Ubuntu 系统 Python 构建工作空间。Agent v2.4.2 单独安装到工作空间的 `build/sim-deps`，构建依赖 `ros-humble-fastrtps`、`ros-humble-fastcdr`、`libtinyxml2-dev`、`libssl-dev` 和 `libspdlog-dev`。通过 `XRCE_AGENT_BIN` 可以指定已有的兼容 Agent。
 
-更换模型后重新编译：
 ```bash
-cd /home/queen/uav/26Season_Fly_ws_archive
-colcon build --packages-select control detect
-source install/setup.bash
+source /opt/ros/humble/setup.bash
+/usr/bin/colcon build --symlink-install --packages-up-to control detect
+./scripts/build_sim_agent.sh
 ```
 
-默认启动：
+默认运行原 `0707.py` 流程。
+
 ```bash
 ./scripts/sim_stack.sh start
 ```
+
+使用 `--profile jetson` 运行 archive 的 `0821auto.py`。它以 `0707.py` 的仿真输入、显示和评估为底座，同步了 Jetson `a5976be` 的任务决策。该模式统一使用 Gazebo 仿真时钟，检测器按实机候选规则发布带源帧时间的观测。
+
+PX4 v1.17 的磁航向最终对齐可能在离地后才完成。该模式在仿真解锁后保持初始 XY 并垂直起飞，等待起飞高度和有效航向后再进入水平任务和视觉对准。
+
+```bash
+./scripts/sim_stack.sh start --profile jetson
+```
+
+可使用 `--transport-only` 只验证 PX4、时钟和相机链路。`--gazebo-headless` 关闭 Gazebo 窗口，`--control-headless --detect-show-image false` 关闭应用窗口。每次启动的组件日志和就绪检查结果保存在 `log/sim/` 的独立目录。另开终端检查 ROS 话题时，使用启动日志中打印的 `ROS_DOMAIN_ID`（默认 `42`），并设置 `ROS_LOCALHOST_ONLY=1`。
 
 停止整套仿真栈：
 
@@ -104,7 +110,7 @@ CONTROL_ARGS="--recon-search-timeout 12" ./scripts/sim_stack.sh start
 
 ### 仿真投水落点判定
 
-`sim/0707.py` 已把两阶段视觉对准与投放结果串成闭环：全局搜索会使用广角相机外参、拍摄时的飞行器位姿和稳健离群值过滤建立 NED 目标地图；每次实际发送舵机投放指令时，节点会以该瞬间的深度相机目标、投放器位置和 PX4 NED 速度计算虚拟载荷的运动学落点。
+两种模式都保留命中评估。在虚拟投水序列开始时，评估器根据当时的深度观测、投放器位置和 PX4 NED 速度计算虚拟载荷的运动学落点。控制窗口显示最近一次评估的状态和误差。评估独立于任务决策，无头运行时照常发布和写入日志。
 
 Gazebo 的 `x500_depth` 没有水体释放/飞溅碰撞传感器，因此该判定是**确定性的弹道评估**，并不模拟流体。结果会发布到 `/simulated_drop_result`，同时写入 `~/flylogs/simulated_drop_eval_<时间>.csv`。其中 `HIT` 表示预测落点到目标中心的水平误差不大于 `hit_radius_m`；`MISS` 与 `NO_FRESH_DEPTH_TARGET` 等状态会保留原因，不能被当作精准命中。
 
@@ -139,4 +145,4 @@ Ctrl+b w    显示窗口列表，用方向键选择，回车进入
 2. 已完成 PX4 1.17 仿真环境配置；
 3. 当前终端已正确加载 ROS 2 和本工作空间环境；
 4. `px4_msgs` 与当前使用的 PX4 版本保持一致。
-5. 使用一键启动脚本时，需要安装 `tmux`，并确保 `MicroXRCEAgent` 可直接执行，且路径正确。
+5. 一键启动需要 `tmux`、Gazebo Harmonic 对应的 `ros_gz_bridge` 和可执行的 Agent v2.4.2。

@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -8,7 +9,9 @@ from detect.target_selection import (
     align_depth_to_color,
     choose_highest_confidence_candidate,
     depth_scale_for_encoding,
+    gazebo_image_pair_error,
     image_timestamps_within_skew,
+    source_stamp_nanoseconds,
     source_timestamp_matches_node_clock,
 )
 
@@ -102,6 +105,19 @@ def test_no_depth_valid_candidate_returns_none():
     assert choose_highest_confidence_candidate(candidates) is None
 
 
+def test_jetson_selection_uses_class_zero_full_frame_and_no_roi_tiebreaker():
+    other_class = dict(candidate(0.99, 3.0, in_roi=True, distance_sq=1.0), class_id=1)
+    missing_depth = dict(candidate(0.98, 0.0, in_roi=True, distance_sq=1.0), class_id=0)
+    inside = dict(candidate(0.80, 3.0, in_roi=True, distance_sq=100.0), class_id=0)
+    outside = dict(candidate(0.80, 3.2, in_roi=False, distance_sq=20.0), class_id=0)
+
+    assert choose_highest_confidence_candidate(
+        [other_class, missing_depth, inside, outside],
+        required_class_id=0,
+        prefer_roi=False,
+    ) is outside
+
+
 def test_source_timestamp_is_used_when_clock_domains_match():
     assert source_timestamp_matches_node_clock(100.0, 100.2)
     assert source_timestamp_matches_node_clock(100.0, 110.0)
@@ -116,6 +132,34 @@ def test_rgb_depth_pair_requires_bounded_capture_time_skew():
     assert image_timestamps_within_skew(10.0, 10.03, 0.04)
     assert not image_timestamps_within_skew(10.0, 10.05, 0.04)
     assert not image_timestamps_within_skew(math.nan, 10.0, 0.04)
+
+
+@pytest.mark.parametrize(('sec', 'nanosec', 'expected'), [
+    (0, 0, None),
+    (-1, 100, None),
+    (1, 1_000_000_000, None),
+    (0, 1, 1),
+    (1234, 8765, 1_234_000_008_765),
+])
+def test_gazebo_source_stamp_is_positive_and_preserves_nanoseconds(sec, nanosec, expected):
+    stamp = SimpleNamespace(sec=sec, nanosec=nanosec)
+
+    assert source_stamp_nanoseconds(stamp) == expected
+
+
+@pytest.mark.parametrize(('stamps', 'now', 'previous', 'expected'), [
+    ((11, 12), 21, (10, 11), None),
+    ((11, 13), 21, None, None),
+    ((11, 12), 0, None, 'waiting for a positive simulation clock'),
+    ((None, 12), 21, None, 'RGB or depth timestamp is zero or invalid'),
+    ((21, 22), 21, None, 'RGB or depth timestamp is in the future'),
+    ((11, 10), 21, None, 'RGB or depth frame is stale'),
+    ((11, 14), 21, None, 'RGB/depth timestamps exceed synchronization tolerance'),
+    ((11, 12), 21, (11, 11), 'RGB or depth timestamp does not advance'),
+    ((11, 12), 21, (10, 13), 'RGB or depth timestamp does not advance'),
+])
+def test_jetson_profile_timing_uses_both_gazebo_capture_stamps(stamps, now, previous, expected):
+    assert gazebo_image_pair_error(stamps, now, 10, 2, previous) == expected
 
 
 def test_identity_depth_registration_preserves_pixel_and_depth():

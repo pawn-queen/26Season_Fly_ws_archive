@@ -1,30 +1,32 @@
 #!/usr/bin/env python3
+"""SITL adapter for the Jetson mission at a5976be."""
 import math
-import rclpy
-from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
-from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleCommand, VehicleLocalPosition, VehicleStatus, VehicleOdometry
-from geometry_msgs.msg import Point
-from std_msgs.msg import Float32
-from sensor_msgs.msg import PointCloud
+import copy
 from collections import deque
+import rclpy
+from rclpy.utilities import remove_ros_args
+from rclpy.node import Node
+from rclpy.clock import Clock, ClockType
+from rclpy.parameter import Parameter
+from rclpy.qos import (QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data)
+from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleCommand, VehicleLocalPosition, VehicleStatus, VehicleOdometry, TimesyncStatus, VehicleLandDetected
+from geometry_msgs.msg import Point
+from std_msgs.msg import String
+from sensor_msgs.msg import Image, PointCloud
+from dataclasses import dataclass, replace
 import time
 from control.DronePositionChecker import DronePositionChecker
 from control.AlignmentChecker import AlignmentChecker
 from control.ServoControl import ServoControl
 from control.gui_support import opencv_gui_available
-from control.target_anchor import (
-    TargetAnchorTracker,
-    altitude_within_threshold,
-    px4_pose_attitude_timestamps_match,
-)
+from control.target_anchor import altitude_within_threshold
+from control.jetson_target_anchor import TargetAnchorTracker
+from control.sim.drop_evaluator import KinematicDropEvaluator
 from control.visual_servoing import VisualServoingController # 从你的包中导入视觉控制器
 import cv2
 from enum import Enum
-import subprocess
-import re
-import os
 import csv
+import os
 import argparse # <<< 新增
 import sys      # <<< 新增
 import threading
@@ -32,7 +34,82 @@ import traceback
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor, ShutdownException
+from rclpy.executors import (
+    ExternalShutdownException, ShutdownException, MultiThreadedExecutor, SingleThreadedExecutor,
+)
+from cv_bridge import CvBridge
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
+from control.pose_time_sync import (
+    TimeContext, PoseTimeSynchronizer, ClockJumpDetector,
+    px4_sample_timestamp_ns, position_sample_from_message,
+    attitude_sample_from_message,
+)
+
+# Separate DDS deliveries can put Gazebo samples ahead of the latest ROS /clock.
+SIM_SAMPLE_LEAD_LIMIT_NS = 200_000_000
+PX4_SAMPLE_MAX_AGE_NS = 1_200_000_000
+
+
+@dataclass(frozen=True)
+class PoseSnapshot:
+    position: object
+    roll: float
+    pitch: float
+    attitude_timestamp_us: object
+    position_received_ns: object
+    attitude_received_ns: object
+    reset_state: tuple
+    ned_epoch: int = 0
+    z_reset_epoch: int = 0
+    sequence: int = 0
+    time_epoch: int = 0
+    attitude_epoch: int = 0
+    attitude_reset_counter: object = None
+    sample_ns: object = None
+    synchronized: bool = False
+    velocity_valid: bool = False
+    heading_valid: bool = False
+
+
+@dataclass(frozen=True)
+class TargetSnapshot:
+    point: object
+    confidence: object
+    received_at: object
+    confident_received_at: object
+    measurement_time_s: object
+    reset_state: object
+    anchor_ned: object
+    anchor_confidence: object
+    last_observation_at_s: object
+    discontinuity_seq: int
+    jump_seq: int
+    session_epoch: int
+    ned_epoch: int
+    time_epoch: int = 0
+    attitude_epoch: int = 0
+    measurement_ns: object = None
+    anchor_observed_at_s: object = None
+
+
+@dataclass(frozen=True)
+class PendingObservation:
+    point: tuple
+    confidence: object
+    measurement_ns: int
+    received_at: object
+    received_monotonic_ns: int
+    session_epoch: int
+    context: object
+
+
+@dataclass(frozen=True)
+class WideCameraFrame:
+    sequence: int
+    sample_ns: int
+    frame: np.ndarray
+    context: TimeContext
+
 
 class DroppingState(Enum):
     IDLE = 0
@@ -59,6 +136,55 @@ class MissionState(Enum):
     RECON_CYCLE = 13                      # 按顺序飞到每个侦察点
 
     MISSION_COMPLETE = 14
+    REQUEST_RTL = 15
+    RTL_ACTIVE = 16
+    DONE = 17
+
+MISSION_STATE_DESCRIPTIONS = {
+    MissionState.START: "等待进入任务",
+    MissionState.TAKING_OFF: "起飞阶段",
+    MissionState.GLOBAL_SEARCH: "投放目标全局搜索",
+    MissionState.TARGETING_CYCLE: "投放目标导航/对准",
+    MissionState.TIMEOUT_DROP: "投放超时强制投放",
+    MissionState.TRANSIT_TO_RECON_OFFBOARD: "准备进入侦察搜索",
+    MissionState.RETURN_TO_CENTER_DROPAREA: "返回投放区中心",
+    MissionState.RECON_SEARCH: "侦察搜索/建图",
+    MissionState.RECON_CYCLE: "侦察目标巡航",
+    MissionState.MISSION_COMPLETE: "任务阶段完成",
+    MissionState.REQUEST_RTL: "请求返航",
+    MissionState.RTL_ACTIVE: "返航中",
+    MissionState.DONE: "任务结束",
+}
+
+class OffboardHeartbeat(Node):
+    """Publish only the PX4 Offboard proof of life on its own executor."""
+
+    def __init__(self, period, enabled, qos_profile, *, context, use_sim_time):
+        super().__init__(
+            'offboard_heartbeat', context=context,
+            parameter_overrides=[Parameter('use_sim_time', value=use_sim_time)],
+            start_parameter_services=False,
+        )
+        self._enabled = enabled
+        self._publisher = self.create_publisher(
+            OffboardControlMode, '/fmu/in/offboard_control_mode', qos_profile,
+        )
+        # Keep dispatch independent of /clock delivery, while PX4 timestamps
+        # still use the same ROS (usually Gazebo) time as trajectory setpoints.
+        self._steady_clock = Clock(clock_type=ClockType.STEADY_TIME)
+        self._timer = self.create_timer(period, self._publish, clock=self._steady_clock)
+
+    def _publish(self):
+        if not self._enabled():
+            return
+        timestamp_us = self.get_clock().now().nanoseconds // 1000
+        if timestamp_us <= 0:
+            return
+        msg = OffboardControlMode()
+        msg.position = True
+        msg.timestamp = timestamp_us
+        self._publisher.publish(msg)
+
 
 class OffboardControl(Node):
     """Node for controlling a vehicle in offboard mode."""
@@ -86,62 +212,78 @@ class OffboardControl(Node):
             depth=1,
         )
 
-        # 将任务状态机、视觉推理、USB 相机和 Offboard 心跳隔离。
-        # 每组内部仍然互斥，避免同一类有状态回调重入。
+        # Serialize each category of stateful mission callbacks independently.
         self.mission_callback_group = MutuallyExclusiveCallbackGroup()
+        self.target_callback_group = MutuallyExclusiveCallbackGroup()
+        self.pose_callback_group = MutuallyExclusiveCallbackGroup()
         self.vision_callback_group = MutuallyExclusiveCallbackGroup()
-        self.heartbeat_callback_group = MutuallyExclusiveCallbackGroup()
         self.image_callback_group = MutuallyExclusiveCallbackGroup()
 
         # 多线程执行器下，共享数据必须以完整快照为单位交换。
-        self._pose_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        # Lock order is commit -> state; no state lock is held during publish.
+        self._position_commit_lock = threading.Lock()
         self._frame_lock = threading.Lock()
         self._vision_result_lock = threading.Lock()
         self._map_data_lock = threading.Lock()
         self._vision_ready_event = threading.Event()
 
         # Create publishers
-        self.offboard_control_mode_publisher = self.create_publisher(
-            OffboardControlMode, '/fmu/in/offboard_control_mode', qos_profile)
         self.trajectory_setpoint_publisher = self.create_publisher(
             TrajectorySetpoint, '/fmu/in/trajectory_setpoint', qos_profile)
         self.vehicle_command_publisher = self.create_publisher(
             VehicleCommand, '/fmu/in/vehicle_command', qos_profile)
+        self.mission_state_publisher = self.create_publisher(String, "/mission_state", 10)
+        self.simulated_drop_result_publisher = self.create_publisher(
+            String, "/simulated_drop_result", 10
+        )
 
         # Create subscribers
         self.vehicle_local_position_subscriber = self.create_subscription(
             VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1', self.vehicle_local_position_callback,
-            qos_profile, callback_group=self.mission_callback_group)
+            qos_profile, callback_group=self.pose_callback_group)
         self.vehicle_status_subscriber = self.create_subscription(
             VehicleStatus, '/fmu/out/vehicle_status_v1', self.vehicle_status_callback,
-            qos_profile, callback_group=self.mission_callback_group)
+            qos_profile, callback_group=self.target_callback_group)
         self.target_position_subscriber = self.create_subscription(Point, '/target_position',
                                                                    self.target_position_callback,
                                                                    target_qos_profile,
-                                                                   callback_group=self.mission_callback_group)
+                                                                   callback_group=self.target_callback_group)
         self.target_observation_subscriber = self.create_subscription(
             PointCloud,
             '/target_observation',
             self.target_observation_callback,
             target_qos_profile,
-            callback_group=self.mission_callback_group,
+            callback_group=self.target_callback_group,
         )
 
         self.vehicle_odometry_subscriber = self.create_subscription(
             VehicleOdometry, '/fmu/out/vehicle_odometry', self.vehicle_odometry_callback,
-            qos_profile, callback_group=self.mission_callback_group)
+            qos_profile, callback_group=self.pose_callback_group)
+        self.timesync_status_subscriber = self.create_subscription(
+            TimesyncStatus, '/fmu/out/timesync_status', self.timesync_status_callback,
+            target_qos_profile, callback_group=self.target_callback_group)
+        self.vehicle_land_detected_subscriber = self.create_subscription(
+            VehicleLandDetected, "/fmu/out/vehicle_land_detected",
+            self.vehicle_land_detected_callback, qos_profile,
+            callback_group=self.mission_callback_group,
+        )
+        # Retries run in the target group, never inside the pose callback or a
+        # control-period polling timer.  A newly received sample wakes it up.
+        self._target_pose_guard = self.create_guard_condition(
+            self._retry_pending_observation, callback_group=self.target_callback_group,
+        )
 
         #这是广角相机的内参和畸变参数
         self.camera_matrix = np.array([
-            [316.3597971, 0., 319.149218],
-            [0., 316.52282281, 257.56238834],
+            [465.7411193847656, 0., 320.0],
+            [0., 465.7411193847656, 240.0],
             [0., 0., 1.]
         ])
+        self.dist_coeffs = np.array([0.0, 0.0, 0.0, 0.0, 0.0]) # 假设畸变可以忽略
 
-        self.dist_coeffs = np.array([0.03886027, -0.06330637, -0.00104666, -0.00198939, 0.0241177]) # 假设畸变可以忽略
-
-        # 广角相机外参：机体坐标系采用 FRD（前、右、下）。
-        # 安装角是相对于默认向下安装姿态、绕机体 FRD 三轴的补偿角。
+        # 广角相机外参：机体坐标系采用 FRD（前、右、下）。安装角用于
+        # 补偿仿真传感器与默认向下安装姿态之间的差异。
         widecam_nominal_rotation = np.array([
             [0.0, -1.0, 0.0],
             [1.0, 0.0, 0.0],
@@ -150,26 +292,34 @@ class OffboardControl(Node):
         widecam_mount_correction = R.from_euler(
             'xyz',
             [args.widecam_roll_deg, args.widecam_pitch_deg, args.widecam_yaw_deg],
-            degrees=True
+            degrees=True,
         ).as_matrix()
         self.R_body_widecam = widecam_mount_correction @ widecam_nominal_rotation
         self.p_widecam_in_body = np.array([
             args.widecam_xoffset,
             args.widecam_yoffset,
-            args.widecam_zoffset
+            args.widecam_zoffset,
         ])
- # 示例值，请务必替换成你自己的测量结果！
+
         self.STATIC_OFFSET_X_FRD = args.depthcam_xoffset # 假设这是旧的x_offset (对应机体前方)
         self.STATIC_OFFSET_Y_FRD = args.depthcam_yoffset  # 假设这是旧的y_offset (对应机体右方)
 
-        CAM_POS_IN_BODY = np.array([self.STATIC_OFFSET_X_FRD, self.STATIC_OFFSET_Y_FRD, 0.15])   # 相机位置 (前, 右, 下) in meters
-        DROPPER_POS_IN_BODY = np.array([0.0, 0.0, 0.15]) # 投放器位置 (前, 右, 下) in meters
+        CAM_POS_IN_BODY = np.array([
+            self.STATIC_OFFSET_X_FRD,
+            self.STATIC_OFFSET_Y_FRD,
+            args.depthcam_zoffset,
+        ])   # 相机位置 (前, 右, 下) in meters
+        DROPPER_POS_IN_BODY = np.array([
+            args.dropper_xoffset,
+            args.dropper_yoffset,
+            args.dropper_zoffset,
+        ]) # 虚拟投放器位置 (前, 右, 下) in meters
 
         # --- 2. 定义相机安装姿态的旋转矩阵 ---
         # 这个矩阵代表: 相机X->机体-Y, 相机Y->机体X, 相机Z->机体Z
         R_body_cam = np.array([
-            [ 0.,  1.,  0.],
-            [ -1., 0.,  0.],
+            [ 0.,  -1.,  0.],
+            [ 1.,  0.,  0.],
             [ 0.,  0.,  1.]
         ])
 
@@ -193,6 +343,11 @@ class OffboardControl(Node):
 
         self.get_logger().info("相机内参已配置。")
 
+        # <<< 新增：从参数获取仿真摄像头话题 >>>
+        self.declare_parameter('sim_camera_topic', '/camera') # 默认订阅 /camera
+        sim_camera_topic = self.get_parameter('sim_camera_topic').get_parameter_value().string_value
+
+
         base_photo_path = args.photo_path
         base_video_path = args.video_path
 
@@ -214,15 +369,15 @@ class OffboardControl(Node):
             video_save_path=base_video_path,       # 视频保存的目录
             video_filename=unique_video_filename,  # 带有时间戳的唯一文件名
             video_fps=30.0,
-            tracking_buffer_size=args.tracking_buffer,                        # 视频帧率 (与你的timer频率匹配)
+            tracking_buffer_size=args.tracking_buffer,
             camera_to_body_rotation=self.R_body_widecam,
             camera_position_in_body=self.p_widecam_in_body,
             min_ground_ray_down=args.widecam_min_ground_ray_down,
-            max_ground_range_m=args.widecam_max_ground_range
+            max_ground_range_m=args.widecam_max_ground_range,
         )
         self.widecam_map_max_speed = args.widecam_map_max_speed
         self.widecam_map_outlier_floor_m = args.widecam_map_outlier_floor
-        self.widecam_pose_attitude_skew_us = int(args.widecam_max_pose_attitude_skew * 1e6)
+        self.widecam_pose_support_ns = int(args.widecam_max_pose_attitude_skew * 1e9)
         self.get_logger().info(
             "Wide-camera map filters: min_down=%.3f, max_range=%.1fm, max_speed=%.2fm/s, "
             "outlier_floor=%.2fm, pose_attitude_skew=%.3fs" % (
@@ -230,28 +385,34 @@ class OffboardControl(Node):
                 args.widecam_max_ground_range,
                 self.widecam_map_max_speed,
                 self.widecam_map_outlier_floor_m,
-                args.widecam_max_pose_attitude_skew
+                args.widecam_max_pose_attitude_skew,
             )
         )
 
-        device_path = self.find_video_device_by_name(args.camera_hint)
-        self.cap = cv2.VideoCapture(device_path if device_path else 0)
-        if not self.cap.isOpened():
-            self.get_logger().error("无法打开摄像头！")
-            rclpy.shutdown()
-
-        self.latest_frame = None  # 用于存储最新接收到的图像帧
-        # A map sample must use the vehicle pose captured with its image frame.
-        self.latest_frame_pose_snapshot = None
-        self.latest_frame_received_time_ns = None
-        self.latest_frame_monotonic_ns = None
+        self.bridge = CvBridge()
+        self._widecam_frames = deque(maxlen=8)
+        self._widecam_frame_context = None
+        self.latest_frame_sample_ns = None
         self.latest_frame_sequence = 0
         self.last_processed_frame_sequence = -1
+        self.image_timeout_sec = args.image_timeout
+        self.image_subscriber = self.create_subscription(
+            Image, sim_camera_topic, self.image_callback, qos_profile_sensor_data,
+            callback_group=self.image_callback_group,
+        )
 
         self.is_vision_ready = False
 
         # === 新增：任务流程管理变量 ===
         self.mission_state = MissionState.START
+        self.vehicle_land_detected = VehicleLandDetected()
+        self.rtl_request_sent = False
+        self.rtl_active_logged = False
+        self.done_logged = False
+        self.offboard_heartbeat_enabled = False
+        self.mission_state_timer = self.create_timer(
+            0.2, self.publish_mission_state, callback_group=self.mission_callback_group,
+        )
         self.target_priority = args.target_order
         self.current_target_index = 0
         self.visited_targets_count = 0
@@ -301,12 +462,9 @@ class OffboardControl(Node):
 
         self.target_position = None
         self.target_confidence = None
-        self.target_observation_sequence = 0
-        self.last_logged_target_observation_sequence = -1
         self.last_confident_target_update_time = None
         self.last_target_measurement_time_s = None
         self.final_alignment_started_at_s = None
-        self.target_pose_history = deque(maxlen=400)
         self.target_pose_max_skew = args.target_pose_max_skew
         self.target_pose_attitude_max_skew = (
             args.target_pose_attitude_max_skew
@@ -399,10 +557,13 @@ class OffboardControl(Node):
             confidence_window_s=args.target_confidence_window,
             hold_duration_s=args.target_anchor_hold_duration,
             selection_mode=args.target_anchor_mode,
+            lock_enabled=args.lock_enabled == 'true',
+            newest_confidence_threshold=args.newest_confidence_threshold,
         )
         self.target_anchor_jump_pending = False
         self.target_anchor_reset_state = None
         self.alignment_target_was_fresh = False
+        self._initialize_shared_state()
 
 
         ### 新增: 用于稳定建图的数据收集变量 ###
@@ -417,26 +578,7 @@ class OffboardControl(Node):
         self.current_dropping_state = {1: DroppingState.IDLE, 2: DroppingState.IDLE}
         self.last_servo_command_time = {1: None, 2: None}
 
-        # ========== 目标像素坐标日志 ==========
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        log_dir = '/home/pixel/flylogs'
-        log_filename = f'bucket_pixel_log_{timestamp}.csv'
-        os.makedirs(log_dir, exist_ok=True)
-        self.pixel_log_path = os.path.join(log_dir, log_filename)
-
-        # 打开文件并保留文件句柄和writer对象
-        self.pixel_log_file = open(self.pixel_log_path, 'w', newline='', encoding='utf-8')
-        self.pixel_log_writer = csv.writer(self.pixel_log_file)
-        # 写入表头
-        self.pixel_log_writer.writerow([
-            'timestamp',
-            'target_x',
-            'target_y',
-            'target_confidence',
-            'alignment_stage',
-        ])
-        self.get_logger().info(f"日志文件已创建并打开: {self.pixel_log_path}")
-        # ===========================================================================
+        self._configure_drop_evaluation(args)
 
         # Create a timer to publish control commands
         self.dt = args.timer_period             # 控制周期 (秒) - 与timer频率一致
@@ -445,19 +587,12 @@ class OffboardControl(Node):
             self.control_timer_callback,
             callback_group=self.mission_callback_group,
         )
-        self.offboard_heartbeat_timer = self.create_timer(
-            self.dt,
-            self.offboard_heartbeat_timer_callback,
-            callback_group=self.heartbeat_callback_group,
+        self.heartbeat = OffboardHeartbeat(
+            min(self.dt, 0.05), lambda: self.offboard_heartbeat_enabled, qos_profile,
+            context=self.context, use_sim_time=self.get_parameter('use_sim_time').value,
         )
-        self.camera_timer = self.create_timer(
-            self.dt,
-            self.camera_timer_callback,
-            callback_group=self.image_callback_group,
-        )
-
-        # 创建一个新的、较慢的视觉处理定时器
-        self.vision_processing_period = args.vision_timer_period # 10Hz, 可根据设备性能调整
+        # 视觉处理周期独立于控制、心跳和相机采集周期。
+        self.vision_processing_period = args.vision_timer_period
         self.vision_timer = self.create_timer(
             self.vision_processing_period,
             self.vision_timer_callback,
@@ -470,6 +605,9 @@ class OffboardControl(Node):
         self.latest_vision_frame_pose = None
         self.latest_vision_frame_sequence = -1
         self.latest_vision_mission_state = None
+        self.vision_epoch = 0
+        self.vision_reset_applied_epoch = 0
+        self.recon_started_ns = None
         # 起飞高度判断阈值
         self.takeoff_threshold = args.takeoff_threshold
         # 向前飞行到达点阈值
@@ -482,7 +620,8 @@ class OffboardControl(Node):
         self.initPositionChecker = DronePositionChecker(
             logger_func=self.get_logger().info,
             tolerance=0.17,
-            duration=5.0
+            duration=5.0,
+            time_func=lambda: self.get_clock().now().nanoseconds / 1e9,
         )
 
           # 初始化 AlignmentChecker
@@ -534,169 +673,604 @@ class OffboardControl(Node):
         self.recon_hover_start_time = None       # 到达侦察点后，悬停开始时间
         self.is_hovering_at_recon_point = False  # 是否正在悬停侦察的标志
 
-    def _record_target_pose_sample(self):
-        """Store the current vehicle pose on the ROS clock for image matching."""
-        position = self.vehicle_local_position
-        position_timestamp_us = (
-            getattr(position, 'timestamp_sample', 0)
-            or getattr(position, 'timestamp', 0)
+    def _initialize_shared_state(self):
+        """Initialize ingress state before any executor can run callbacks."""
+        self._received_pose = PoseSnapshot(
+            self.vehicle_local_position, self.vehicle_roll, self.vehicle_pitch,
+            self.vehicle_attitude_timestamp_us, None, None,
+            self._local_position_reset_state(),
         )
-        if not px4_pose_attitude_timestamps_match(
-            position_timestamp_us,
-            self.vehicle_attitude_timestamp_us,
-            self.target_pose_attitude_max_skew,
-        ):
-            return
+        self._received_vehicle_status = self.vehicle_status
+        self._control_pose_snapshot = self._received_pose
+        self._control_ned_epoch = 0
+        self._control_z_reset_epoch = 0
+        self._control_time_epoch = 0
+        self._control_attitude_epoch = 0
+        self._consumed_sync_context = TimeContext()
+        self._pose_sync = PoseTimeSynchronizer(
+            max_history=400,
+            max_support_ns=round(min(self.target_pose_max_skew, 0.10) * 1e9),
+        )
+        self._clock_jump_detector = ClockJumpDetector()
+        self._reference_min_sample_ns = 0
+        self._last_position_sample_ns = 0
+        self._last_attitude_sample_ns = 0
+        self._pending_observation = None
+        self._control_pose_fresh = False
+        self._control_pose_matched_this_cycle = False
+        self._last_dds_timesync_offset_us = None
+        self._time_sync_reason = None
+        self._sync_reset_pending = False
+        self._pending_clock_jumps = 0
+        self._pending_height_rebase = False
+        self._session_epoch = 0
+        self._alignment_active = False
+        self._alignment_started_at_s = None
+        self._alignment_ned_epoch = 0
+        self._alignment_time_epoch = 0
+        self._alignment_attitude_epoch = 0
+        self._received_target_point = None
+        self._received_target_confidence = None
+        self._received_target_at = None
+        self._received_confident_target_at = None
+        self._received_measurement_time_s = None
+        self._received_measurement_ns = None
+        self._received_target_reset_state = None
+        self._discontinuity_seq = 0
+        self._jump_seq = 0
+        self._consumed_discontinuity_seq = 0
+        self._consumed_jump_seq = 0
+        self._control_target_snapshot = self._target_snapshot_locked()
 
-        body_to_ned = self._body_to_ned_rotation()
-        position_ned = np.array([position.x, position.y, position.z], dtype=float)
-        position_valid = (
-            getattr(position, 'xy_valid', True)
-            and getattr(position, 'z_valid', True)
+    def _target_snapshot_locked(self):
+        """Caller holds the state lock; never expose the mutable tracker."""
+        tracker = self.target_anchor_tracker
+        return TargetSnapshot(
+            self._received_target_point, self._received_target_confidence,
+            self._received_target_at, self._received_confident_target_at,
+            self._received_measurement_time_s, self._received_target_reset_state,
+            tracker.anchor_ned, tracker.anchor_confidence,
+            tracker.last_observation_at_s, self._discontinuity_seq,
+            self._jump_seq, self._session_epoch, self._alignment_ned_epoch,
+            self._alignment_time_epoch, self._alignment_attitude_epoch,
+            self._received_measurement_ns, tracker.anchor_observed_at_s,
         )
+
+    def _install_target_snapshot(self, snapshot):
+        """Only the control group writes these per-cycle task cache fields."""
+        self._control_target_snapshot = snapshot
+        self.target_position = (
+            None if snapshot.point is None else Point(
+                x=snapshot.point[0], y=snapshot.point[1], z=snapshot.point[2]
+            )
+        )
+        self.target_confidence = snapshot.confidence
+        self.last_target_update_time = snapshot.received_at
+        self.last_confident_target_update_time = snapshot.confident_received_at
+        self.last_target_measurement_time_s = snapshot.measurement_time_s
+        self.target_anchor_reset_state = snapshot.reset_state
+        self.target_stream_discontinuity_pending = (
+            snapshot.discontinuity_seq > self._consumed_discontinuity_seq
+        )
+        self.target_anchor_jump_pending = snapshot.jump_seq > self._consumed_jump_seq
+
+    def _reset_target_context(self, active, started_at_s=None):
+        """Atomically invalidate in-flight observations at a task boundary."""
+        with self._state_lock:
+            self._session_epoch += 1
+            self._alignment_active = active
+            self._alignment_started_at_s = started_at_s
+            self._alignment_ned_epoch = self._received_pose.ned_epoch
+            self._alignment_time_epoch = self._received_pose.time_epoch
+            self._alignment_attitude_epoch = self._received_pose.attitude_epoch
+            self._pending_observation = None
+            self.target_anchor_tracker.reset()
+            self._received_target_point = None
+            self._received_target_confidence = None
+            self._received_target_at = None
+            self._received_confident_target_at = None
+            self._received_measurement_time_s = None
+            self._received_measurement_ns = None
+            self._received_target_reset_state = (
+                self._local_position_reset_state() if active else None
+            )
+            snapshot = self._target_snapshot_locked()
+            # A later event must remain pending; acknowledge only this boundary.
+            self._consumed_discontinuity_seq = snapshot.discontinuity_seq
+            self._consumed_jump_seq = snapshot.jump_seq
+        self._install_target_snapshot(snapshot)
+
+    def _deactivate_final_alignment(self):
+        self.is_final_aligning = False
+        self._reset_target_context(False)
+
+    def _capture_control_snapshot(self):
+        """Use one interpolated snapshot at the latest common sample time."""
+        self._check_timebase()
+        with self._state_lock:
+            ingress = self._received_pose
+            context = self._pose_context_locked()
+            status = self._received_vehicle_status
+            snapshot = self._target_snapshot_locked()
+        matched = self._pose_sync.latest_common(
+            context, max_sample_ns=self.get_clock().now().nanoseconds,
+            require_heading=not self._sim_heading_bootstrap_active(),
+        )
+        synchronized = matched.pose
+        self._control_pose_matched_this_cycle = synchronized is not None
+        pose = self._control_pose_snapshot
+        if synchronized is not None:
+            # Never mutate an ingress message: other callbacks retain it.
+            position = copy.copy(synchronized.source_position)
+            position.x, position.y, position.z = synchronized.position
+            position.vx, position.vy, position.vz = synchronized.velocity
+            position.heading = synchronized.heading
+            position.timestamp_sample = synchronized.sample_ns // 1000
+            pose = replace(
+                ingress, position=position, roll=synchronized.roll,
+                pitch=synchronized.pitch,
+                attitude_timestamp_us=synchronized.sample_ns // 1000,
+                position_received_ns=synchronized.position_received_ns,
+                attitude_received_ns=synchronized.attitude_received_ns,
+                sample_ns=synchronized.sample_ns, synchronized=True,
+                velocity_valid=synchronized.velocity_valid,
+                heading_valid=synchronized.heading_valid,
+            )
+            self._control_pose_snapshot = pose
+            self.vehicle_local_position = pose.position
+            self.vehicle_roll = pose.roll
+            self.vehicle_pitch = pose.pitch
+            self.vehicle_attitude_timestamp_us = pose.attitude_timestamp_us
+            self._control_ned_epoch = pose.ned_epoch
+            self._control_z_reset_epoch = pose.z_reset_epoch
+            self._control_time_epoch = pose.time_epoch
+            self._control_attitude_epoch = pose.attitude_epoch
+        self.vehicle_status = status
+        self._control_pose_fresh = (
+            synchronized is not None and self._precision_pose_is_current()
+        )
+        reference_changed = context != self._consumed_sync_context
+        z_changed = ingress.z_reset_epoch != getattr(self, '_consumed_z_reset_epoch', 0)
+        if z_changed and self.is_final_aligning:
+            self._pending_height_rebase = True
+        self._consumed_sync_context = context
+        self._consumed_z_reset_epoch = ingress.z_reset_epoch
+        if reference_changed and self.is_final_aligning:
+            self._invalidate_target_anchor(
+                "时间或PX4位姿参考已重置：清除旧目标并重新开始连续对准计时。",
+                rebase_height=self._pending_height_rebase and synchronized is not None,
+            )
+            if synchronized is not None:
+                self._pending_height_rebase = False
+        elif self._pending_height_rebase and synchronized is not None and self.is_final_aligning:
+            self._invalidate_target_anchor("新NED采样位姿已就绪，更新对准高度参考。", rebase_height=True)
+            self._pending_height_rebase = False
+        else:
+            self._install_target_snapshot(snapshot)
+
+    def _pose_context_locked(self):
+        pose = self._received_pose
+        return TimeContext(
+            time_epoch=pose.time_epoch, ned_epoch=pose.ned_epoch,
+            attitude_epoch=pose.attitude_epoch,
+        )
+
+    def _sim_heading_bootstrap_active(self):
+        # EKF2 may complete its heading alignment only after SITL is airborne.
+        return self.get_clock().ros_time_is_active and not self.is_AtTakeoffHeight
+
+    def _precision_pose_is_current(self):
+        return self._pose_is_current(require_heading=True)
+
+    def _pose_is_current(self, *, require_heading):
+        pose = self._control_pose_snapshot
         if (
-            body_to_ned is None
-            or not position_valid
-            or not np.all(np.isfinite(position_ned))
+            not self._control_pose_matched_this_cycle
+            or not pose.synchronized or pose.sample_ns is None or not pose.velocity_valid
         ):
-            return
-        now_s = self.get_clock().now().nanoseconds / 1e9
-        reset_state = self._local_position_reset_state()
-        if self.target_pose_history:
-            last_time_s, _, _, last_reset_state = self.target_pose_history[-1]
-            if now_s < last_time_s or reset_state != last_reset_state:
-                self.target_pose_history.clear()
-        self.target_pose_history.append(
-            (now_s, position_ned, body_to_ned, reset_state)
+            return False
+        age_ns = self.get_clock().now().nanoseconds - pose.sample_ns
+        with self._state_lock:
+            ingress = self._received_pose
+            context_current = (
+                not self._sync_reset_pending
+                and pose.ned_epoch == ingress.ned_epoch
+                and pose.time_epoch == ingress.time_epoch
+                and pose.attitude_epoch == ingress.attitude_epoch
+            )
+            ingress_heading_valid = getattr(ingress.position, 'heading_good_for_control', False)
+        latest_position = pose.position
+        return (
+            context_current and 0 <= age_ns <= 200_000_000
+            and getattr(latest_position, 'xy_valid', False)
+            and getattr(latest_position, 'z_valid', False)
+            and getattr(latest_position, 'v_xy_valid', False)
+            and getattr(latest_position, 'v_z_valid', False)
+            and (not require_heading or (pose.heading_valid and ingress_heading_valid))
+            and all(math.isfinite(value) for value in (
+                latest_position.x, latest_position.y, latest_position.z,
+                latest_position.vx, latest_position.vy, latest_position.vz,
+            ))
+            and math.isfinite(pose.roll) and math.isfinite(pose.pitch)
         )
 
-    def _target_pose_at(self, measurement_time_s):
-        """Return the pose nearest an image timestamp, or ``None`` if too far."""
-        if measurement_time_s is None:
-            if not self.target_pose_history:
-                return None
-            sample_time_s, position_ned, body_to_ned, reset_state = (
-                self.target_pose_history[-1]
-            )
-            sample_age_s = (
-                self.get_clock().now().nanoseconds / 1e9 - sample_time_s
-            )
-            if not 0.0 <= sample_age_s <= self.target_pose_max_skew:
-                return None
-            return position_ned, body_to_ned, reset_state
+    def _reset_sync_locked(self, reason, minimum_sample_ns=0):
+        """Called under commit -> state locks; no task cache is modified here."""
+        self._reference_min_sample_ns = minimum_sample_ns
+        self._pose_sync.reset(self._pose_context_locked(), minimum_sample_ns)
+        self._pending_observation = None
+        self._last_position_sample_ns = 0
+        self._last_attitude_sample_ns = 0
+        self.target_anchor_tracker.reset()
+        self._received_target_point = self._received_target_confidence = None
+        self._received_target_at = self._received_confident_target_at = None
+        self._received_measurement_time_s = self._received_target_reset_state = None
+        self._received_measurement_ns = None
+        self._discontinuity_seq += 1
+        self._time_sync_reason = reason
 
-        if not math.isfinite(measurement_time_s):
-            return None
-        if not self.target_pose_history:
-            return None
-        sample_time_s, position_ned, body_to_ned, reset_state = min(
-            self.target_pose_history,
-            key=lambda sample: abs(sample[0] - measurement_time_s),
-        )
-        pose_skew_s = abs(sample_time_s - measurement_time_s)
-        if pose_skew_s > self.target_pose_max_skew:
+    def _check_timebase(self):
+        """Detect clock changes before accepting or committing clocked data."""
+        with self._state_lock:
+            clock = self.get_clock()
+            ros_ns = clock.now().nanoseconds
+            mono_ns = time.monotonic_ns()
+            sim_active = bool(getattr(clock, 'ros_time_is_active', False))
+            change = self._clock_jump_detector.observe(
+                ros_ns, mono_ns, use_sim_time=sim_active, clock_source=sim_active,
+            )
+            if self._sync_reset_pending:
+                if change.jumped:
+                    self._pending_clock_jumps += 1
+                return False
+            if change.jumped:
+                # Block new commits immediately, then serialize only the
+                # exceptional reset with command publication. Normal ingress
+                # does not wait for the commit lock.
+                self._sync_reset_pending = True
+                self._pending_clock_jumps = 1
+        if change.jumped:
+            with self._position_commit_lock:
+                with self._state_lock:
+                    # More than one wall-clock step can happen while waiting
+                    # for an in-flight publication. Use the latest cutoff,
+                    # rather than leaving a future floor after a second step.
+                    clock = self.get_clock()
+                    cutoff_ns = clock.now().nanoseconds
+                    sim_active = bool(getattr(clock, 'ros_time_is_active', False))
+                    latest_change = self._clock_jump_detector.observe(
+                        cutoff_ns, time.monotonic_ns(), use_sim_time=sim_active,
+                        clock_source=sim_active,
+                    )
+                    if latest_change.jumped:
+                        self._pending_clock_jumps += 1
+                    self._received_pose = replace(
+                        self._received_pose,
+                        time_epoch=self._received_pose.time_epoch + self._pending_clock_jumps,
+                    )
+                    self._reset_sync_locked(change.reason, cutoff_ns)
+                    self._sync_reset_pending = False
+                    self._pending_clock_jumps = 0
             self.get_logger().warn(
-                "目标图像与最近飞机位姿相差 %.3fs，已忽略该观测。" % pose_skew_s,
+                "ROS时间基准变化，清除采样历史和待配对观测：%s" % change.reason,
                 throttle_duration_sec=2,
             )
+        return True
+
+    def timesync_status_callback(self, msg):
+        """DDS diagnostics only; timestamps are already converted by PX4."""
+        if msg.source_protocol != getattr(TimesyncStatus, 'SOURCE_PROTOCOL_DDS', 2):
+            return
+        offset_us = int(msg.estimated_offset)
+        old_offset = self._last_dds_timesync_offset_us
+        self._last_dds_timesync_offset_us = offset_us
+        anomalous = (
+            msg.round_trip_time > 50_000
+            or (old_offset is not None and abs(offset_us - old_offset) > 50_000)
+        )
+        log = self.get_logger().warn if anomalous else self.get_logger().info
+        log(
+            "DDS时间同步：RTT=%.3fms，offset=%dus，变化=%dus（不重复加偏移）。"
+            % (msg.round_trip_time / 1000.0, offset_us,
+               0 if old_offset is None else offset_us - old_offset),
+            throttle_duration_sec=2 if anomalous else 10,
+        )
+
+    def _refresh_control_target_snapshot(self, now_s):
+        """Refresh only in the original active alignment control branch."""
+        with self._state_lock:
+            if (
+                not self._alignment_active
+                or self._received_pose.ned_epoch != self._control_ned_epoch
+                or self._received_pose.time_epoch != self._control_time_epoch
+                or self._received_pose.attitude_epoch != self._control_attitude_epoch
+                or self._session_epoch != self._control_target_snapshot.session_epoch
+            ):
+                return False
+            old_anchor = self.target_anchor_tracker.anchor_ned
+            self.target_anchor_tracker.refresh(now_s)
+            new_anchor = self.target_anchor_tracker.anchor_ned
+            if old_anchor is not None and new_anchor is not None:
+                if math.hypot(
+                    new_anchor[0] - old_anchor[0], new_anchor[1] - old_anchor[1],
+                ) >= self.second_alignment_checker.threshold:
+                    self._jump_seq += 1
+            snapshot = self._target_snapshot_locked()
+        self._install_target_snapshot(snapshot)
+        return True
+
+    def _alignment_commit_is_current(self):
+        """Check reset/event versions before committing successful alignment."""
+        snapshot = self._control_target_snapshot
+        if not self._precision_pose_is_current():
+            return False
+        now_ns = self.get_clock().now().nanoseconds
+        timeout_ns = round(self.target_timeout_duration * 1e9)
+        if (
+            snapshot.measurement_ns is None or snapshot.received_at is None
+            or snapshot.anchor_ned is None
+            or not 0 <= now_ns - snapshot.measurement_ns < timeout_ns
+            or not 0 <= now_ns - snapshot.received_at.nanoseconds < timeout_ns
+        ):
+            return False
+        with self._state_lock:
+            return (
+                not self._sync_reset_pending
+                and self._alignment_active
+                and self._received_pose.ned_epoch == self._control_ned_epoch
+                and self._received_pose.time_epoch == self._control_time_epoch
+                and self._received_pose.attitude_epoch == self._control_attitude_epoch
+                and self._session_epoch == snapshot.session_epoch
+                and self._alignment_time_epoch == snapshot.time_epoch
+                and self._alignment_attitude_epoch == snapshot.attitude_epoch
+                and self._discontinuity_seq == snapshot.discontinuity_seq
+                and self._jump_seq == snapshot.jump_seq
+            )
+
+    def _drop_aligned_payload(self, number):
+        """Do not turn an invalidated precision result into a normal drop."""
+        if not self._check_timebase():
+            self.second_alignment_complete = False
+            return False
+        with self._position_commit_lock:
+            if not self._alignment_commit_is_current():
+                self.second_alignment_complete = False
+                return False
+            self.drop_payload(number, reason='aligned')
+        return True
+
+    def _consume_target_events(self, alignment_data_valid):
+        """Preserve original reset priority without clearing concurrent events."""
+        snapshot = self._control_target_snapshot
+        if self.target_stream_discontinuity_pending:
+            self._reset_active_alignment_tracking(
+                "目标观测时间不连续：重新开始连续对准计时。",
+                reset_timeout=True,
+            )
+            self._consumed_discontinuity_seq = snapshot.discontinuity_seq
+            self._consumed_jump_seq = snapshot.jump_seq
+            self.target_stream_discontinuity_pending = False
+            self.target_anchor_jump_pending = False
+            self.alignment_target_was_fresh = False
+        elif self.alignment_target_was_fresh and not alignment_data_valid:
+            self._reset_active_alignment_tracking(
+                "目标观测中断：重置连续对准计时，但短时继续追踪固定NED锚点。"
+            )
+            self._consumed_jump_seq = snapshot.jump_seq
+            self.target_anchor_jump_pending = False
+        elif alignment_data_valid and self.target_anchor_jump_pending:
+            self._reset_active_alignment_tracking(
+                "最高置信度目标锚点发生明显变化：重新开始连续对准计时。",
+                reset_timeout=True,
+            )
+            self._consumed_jump_seq = snapshot.jump_seq
+            self.target_anchor_jump_pending = False
+        self.alignment_target_was_fresh = alignment_data_valid
+
+    def _target_pose_at(self, measurement_ns, expected_context=None):
+        """Strict sample-time interpolation; never substitute receive time."""
+        if measurement_ns is None:
             return None
-        return position_ned, body_to_ned, reset_state
+        return self._pose_sync.match(
+            int(measurement_ns), expected_context,
+            max_sample_ns=self.get_clock().now().nanoseconds,
+        ).pose
 
     def _store_target_observation(
-        self,
-        x,
-        y,
-        z,
-        confidence,
-        measurement_time_s=None,
+        self, x, y, z, confidence, measurement_time_s=None, *, measurement_ns=None,
     ):
-        """Validate one camera observation and immediately anchor it in NED."""
-        if not self.is_final_aligning:
+        """Save only the latest stamped observation and try sample-time pairing."""
+        if not self._check_timebase():
             return
         values = (x, y, z)
         if not all(math.isfinite(value) for value in values) or z <= 0.0:
-            self.get_logger().warn(
-                "忽略无效目标坐标: (%.3f, %.3f, %.3f)" % values,
-                throttle_duration_sec=2,
-            )
+            self.get_logger().warn("忽略无效目标坐标。", throttle_duration_sec=2)
             return
         if confidence is not None and not math.isfinite(confidence):
-            self.get_logger().warn("忽略置信度无效的目标观测。", throttle_duration_sec=2)
             return
-
-        now = self.get_clock().now()
-        now_s = now.nanoseconds / 1e9
-        observation_time_s = (
-            now_s if measurement_time_s is None else float(measurement_time_s)
-        )
-        if (
-            self.final_alignment_started_at_s is not None
-            and observation_time_s < self.final_alignment_started_at_s
+        if self.target_anchor_tracker.lock_enabled and confidence is None:
+            return
+        if self.target_anchor_tracker.selection_mode == 'newest' and (
+            confidence is None
+            or confidence < self.target_anchor_tracker.newest_confidence_threshold
         ):
-            self.get_logger().warn(
-                "忽略进入最终对准前拍摄的旧目标图像。",
-                throttle_duration_sec=2,
-            )
             return
-
-        pose = self._target_pose_at(measurement_time_s)
-        camera_point = np.array([x, y, z, 1.0], dtype=float)
-        if pose is None:
-            self.get_logger().warn(
-                "没有与目标图像同步的有效飞机位姿，暂不接收该观测。",
-                throttle_duration_sec=2,
-            )
-            return
-        position_ned, body_to_ned, reset_state = pose
-
-        target_body = self.T_body_cam @ camera_point
-        target_ned = body_to_ned @ target_body[:3] + position_ned
-        if not np.all(np.isfinite(target_ned)):
-            self.get_logger().warn(
-                "目标坐标转换到NED后无效，已忽略。",
-                throttle_duration_sec=2,
-            )
-            return
-        receive_gap_s = None
-        if self.last_target_update_time is not None:
-            receive_gap_s = (
-                now - self.last_target_update_time
-            ).nanoseconds / 1e9
-            if receive_gap_s < 0.0:
-                self.target_anchor_tracker.reset()
-                self.last_target_measurement_time_s = None
-                self.target_stream_discontinuity_pending = True
-            elif receive_gap_s > self.target_timeout_duration:
-                self.target_anchor_tracker.reset()
-                self.target_stream_discontinuity_pending = True
-
-        if self.last_target_measurement_time_s is not None:
-            measurement_gap_s = (
-                observation_time_s - self.last_target_measurement_time_s
-            )
-            if measurement_gap_s <= 0.0:
-                self.get_logger().warn(
-                    "忽略时间戳倒序或重复的目标观测。",
-                    throttle_duration_sec=2,
-                )
+        # Float seconds remain accepted by internal offline callers only; the
+        # hardware callback constructs exact integer nanoseconds from Header.
+        if measurement_ns is None and measurement_time_s is not None:
+            if not math.isfinite(measurement_time_s):
                 return
-            if measurement_gap_s > self.target_timeout_duration:
+            measurement_ns = round(measurement_time_s * 1e9)
+        now = self.get_clock().now()
+        mono_ns = time.monotonic_ns()
+        if measurement_ns is None or measurement_ns <= 0:
+            self.get_logger().warn("目标缺少有效采样时间，暂不参与对准。", throttle_duration_sec=2)
+            return
+        age_ns = now.nanoseconds - measurement_ns
+        if not 0 <= age_ns <= round(self.target_timeout_duration * 1e9):
+            self.get_logger().warn("目标采样时间在未来或已过期，忽略观测。", throttle_duration_sec=2)
+            return
+        with self._state_lock:
+            context = self._pose_context_locked()
+            if (
+                not self._alignment_active
+                or context.ned_epoch != self._alignment_ned_epoch
+                or context.time_epoch != self._alignment_time_epoch
+                or context.attitude_epoch != self._alignment_attitude_epoch
+            ):
+                return
+            if (
+                self._alignment_started_at_s is not None
+                and measurement_ns < round(self._alignment_started_at_s * 1e9)
+            ):
+                return
+            previous = self._pending_observation
+            if (
+                (previous is not None and previous.context == context
+                 and measurement_ns <= previous.measurement_ns)
+                or (self._received_measurement_ns is not None
+                    and measurement_ns <= self._received_measurement_ns)
+            ):
+                return
+            pending = PendingObservation(
+                tuple(float(value) for value in values), confidence, measurement_ns,
+                now, mono_ns, self._session_epoch, context,
+            )
+            self._pending_observation = pending
+        self._retry_pending_observation()
+
+    def _retry_pending_observation(self):
+        """Target-group GuardCondition callback; pose ingress does not fuse."""
+        if not self._check_timebase():
+            return
+        with self._state_lock:
+            pending = self._pending_observation
+            if pending is None:
+                return
+            context = self._pose_context_locked()
+            current = (
+                self._alignment_active and self._session_epoch == pending.session_epoch
+                and context == pending.context
+            )
+        if not current:
+            self._discard_pending_observation(pending)
+            return
+        elapsed_ns = time.monotonic_ns() - pending.received_monotonic_ns
+        now = self.get_clock().now()
+        age_ns = now.nanoseconds - pending.measurement_ns
+        if (
+            not 0 <= elapsed_ns <= 100_000_000
+            or not 0 <= age_ns <= round(self.target_timeout_duration * 1e9)
+        ):
+            self._discard_pending_observation(pending)
+            self.get_logger().warn("目标等待采样位姿超过100ms或已过期，丢弃观测。", throttle_duration_sec=2)
+            return
+        match = self._pose_sync.match(
+            pending.measurement_ns, pending.context, max_sample_ns=now.nanoseconds,
+        )
+        if match.pose is None:
+            if not match.wait_for_future:
+                self._discard_pending_observation(pending)
+            self.get_logger().warn(
+                "目标采样位姿尚不能严格插值：%s" % match.reason,
+                throttle_duration_sec=2,
+            )
+            return
+        pose = match.pose
+        target_body = self.T_body_cam @ np.array([*pending.point, 1.0], dtype=float)
+        target_ned = np.asarray(pose.rotation) @ target_body[:3] + np.asarray(pose.position)
+        if not np.all(np.isfinite(target_ned)):
+            self._discard_pending_observation(pending)
+            return
+        self._check_timebase()
+        # Coordinate conversion and interpolation are outside the short lock.
+        # Check the original deadline again after any slow conversion.
+        with self._position_commit_lock:
+            with self._state_lock:
+                now_ns = self.get_clock().now().nanoseconds
+                if (
+                    self._pending_observation is not pending
+                    or self._sync_reset_pending
+                    or not self._alignment_active
+                    or self._session_epoch != pending.session_epoch
+                    or self._pose_context_locked() != pending.context
+                    or time.monotonic_ns() - pending.received_monotonic_ns > 100_000_000
+                    or not 0 <= now_ns - pending.measurement_ns <= round(self.target_timeout_duration * 1e9)
+                ):
+                    if self._pending_observation is pending:
+                        self._pending_observation = None
+                    return
+                reset_state = self._position_reset_state(pose.source_position)
+                rejection = self._commit_target_observation_locked(
+                    target_ned, pending.point, pending.confidence,
+                    pending.measurement_ns / 1e9, pending.received_at, reset_state,
+                    fusion_now_s=now_ns / 1e9,
+                    measurement_ns=pending.measurement_ns,
+                )
+                self._pending_observation = None
+        if rejection:
+            self.get_logger().warn("目标观测未提交：%s" % rejection, throttle_duration_sec=2)
+
+    def _discard_pending_observation(self, pending):
+        with self._state_lock:
+            if self._pending_observation is pending:
+                self._pending_observation = None
+
+    def _commit_target_observation_locked(
+        self, target_ned, point, confidence, observation_time_s, now, reset_state,
+        fusion_now_s=None,
+        measurement_ns=None,
+    ):
+        """Commit against current ingress timestamps; caller holds state lock."""
+        now_s = now.nanoseconds / 1e9
+        if measurement_ns is None:
+            measurement_ns = round(observation_time_s * 1e9)
+        accepted_stream_gap = False
+        if self._received_target_at is not None:
+            receive_gap_ns = (now - self._received_target_at).nanoseconds
+            if receive_gap_ns < 0:
                 self.target_anchor_tracker.reset()
-                self.target_stream_discontinuity_pending = True
+                self._received_measurement_time_s = None
+                self._received_measurement_ns = None
+                self._discontinuity_seq += 1
+            elif receive_gap_ns > round(self.target_timeout_duration * 1e9):
+                if self.target_anchor_tracker.lock_enabled:
+                    accepted_stream_gap = True
+                else:
+                    self.target_anchor_tracker.reset()
+                    self._discontinuity_seq += 1
+
+        if self._received_measurement_ns is not None:
+            measurement_gap_ns = measurement_ns - self._received_measurement_ns
+            if measurement_gap_ns <= 0:
+                return 'timestamp'
+            if measurement_gap_ns > round(self.target_timeout_duration * 1e9):
+                if self.target_anchor_tracker.lock_enabled:
+                    accepted_stream_gap = True
+                else:
+                    self.target_anchor_tracker.reset()
+                    self._discontinuity_seq += 1
 
         if (
-            self.target_anchor_reset_state is not None
-            and reset_state != self.target_anchor_reset_state
+            self._received_target_reset_state is not None
+            and reset_state != self._received_target_reset_state
         ):
             self.target_anchor_tracker.reset()
-            self.target_stream_discontinuity_pending = True
+            self._discontinuity_seq += 1
         old_anchor = self.target_anchor_tracker.anchor_ned
-        self.target_anchor_tracker.add_observation(
+        result = self.target_anchor_tracker.ingest_observation(
             target_ned,
             observed_at_s=observation_time_s,
             confidence=confidence,
+            now_s=now_s if fusion_now_s is None else fusion_now_s,
         )
-        self.target_anchor_reset_state = reset_state
+        if not result.accepted:
+            return 'filtered'
+        if result.lock_acquired or accepted_stream_gap:
+            # The control loop clears alignment timers and PID history before
+            # using the newly acquired/recovered observation.
+            self._discontinuity_seq += 1
+        self._received_target_reset_state = reset_state
         new_anchor = self.target_anchor_tracker.anchor_ned
         if old_anchor is not None and new_anchor is not None:
             anchor_jump = math.hypot(
@@ -704,15 +1278,16 @@ class OffboardControl(Node):
                 new_anchor[1] - old_anchor[1],
             )
             if anchor_jump >= self.second_alignment_checker.threshold:
-                self.target_anchor_jump_pending = True
+                self._jump_seq += 1
 
-        self.target_position = Point(x=float(x), y=float(y), z=float(z))
-        self.target_confidence = None if confidence is None else float(confidence)
-        self.last_target_update_time = now
-        self.last_target_measurement_time_s = observation_time_s
-        self.target_observation_sequence += 1
+        self._received_target_point = point
+        self._received_target_confidence = None if confidence is None else float(confidence)
+        self._received_target_at = now
+        self._received_measurement_time_s = observation_time_s
+        self._received_measurement_ns = measurement_ns
         if confidence is not None:
-            self.last_confident_target_update_time = now
+            self._received_confident_target_at = now
+        return None
 
     def target_observation_callback(self, msg: PointCloud):
         """Receive one stamped camera point with a confidence channel."""
@@ -738,149 +1313,202 @@ class OffboardControl(Node):
             )
             return
         point = msg.points[0]
-        measurement_time_s = (
-            float(msg.header.stamp.sec)
-            + float(msg.header.stamp.nanosec) / 1e9
-        )
+        seconds = int(msg.header.stamp.sec)
+        nanoseconds = int(msg.header.stamp.nanosec)
+        if seconds < 0 or not 0 <= nanoseconds < 1_000_000_000:
+            self.get_logger().warn("忽略格式无效的图像采样时间。", throttle_duration_sec=2)
+            return
+        measurement_ns = seconds * 1_000_000_000 + nanoseconds
         self._store_target_observation(
             point.x,
             point.y,
             point.z,
             confidence_channel.values[0],
-            measurement_time_s=measurement_time_s,
+            measurement_ns=measurement_ns,
         )
 
     def target_position_callback(self, msg: Point):
-        """Fallback for detectors that only publish the legacy Point topic."""
-        now = self.get_clock().now()
-        if self.last_confident_target_update_time is not None:
-            structured_age_s = (
-                now - self.last_confident_target_update_time
-            ).nanoseconds / 1e9
-            # The new detector publishes the legacy Point immediately after the
-            # confidence-bearing observation.  Ignore that duplicate while the
-            # structured stream is alive; fall back within one missed period.
-            if (
-                0.0 <= structured_age_s
-                <= min(0.75, self.target_timeout_duration)
-            ):
-                return
-        self._store_target_observation(msg.x, msg.y, msg.z, confidence=None)
+        """An unstamped legacy Point cannot support precise sample pairing."""
+        if self._alignment_active:
+            self.get_logger().warn(
+                "/target_position没有采样时间，不参与精对准；等待/target_observation。",
+                throttle_duration_sec=5,
+            )
 
     def fly_to_position(self, x, y, z):
         """Fly to the specified position."""
         self.publish_position_setpoint(x, y, z)
 
+    def _px4_sample_in_ingress_window(self, sample_ns, now_ns):
+        if sample_ns is None or now_ns <= 0:
+            return False
+        lead_limit = SIM_SAMPLE_LEAD_LIMIT_NS if self.get_clock().ros_time_is_active else 0
+        return -lead_limit <= now_ns - sample_ns <= PX4_SAMPLE_MAX_AGE_NS
+
     def vehicle_local_position_callback(self, vehicle_local_position):
-        """Callback function for vehicle_local_position topic subscriber."""
-        with self._pose_lock:
-            self.vehicle_local_position = vehicle_local_position
-        current_reset_state = self._local_position_reset_state()
-        if (
-            self.is_final_aligning
-            and self.target_anchor_reset_state is not None
-            and current_reset_state != self.target_anchor_reset_state
-        ):
-            z_reference_changed = (
-                current_reset_state[1] != self.target_anchor_reset_state[1]
-            )
-            self._invalidate_target_anchor(
-                "PX4位置回调检测到本地NED参考重置：立即丢弃旧目标锚点。",
-                rebase_height=z_reference_changed,
-            )
-        self._record_target_pose_sample()
-
-    def _capture_widecam_pose_snapshot(self):
-        """Return a valid NED/attitude state to associate with a camera frame."""
-        # 相机回调与 PX4 位姿回调并行执行；一次性复制组合位姿，避免
-        # position、roll/pitch 和姿态时间戳来自不同次更新。
-        with self._pose_lock:
-            position = self.vehicle_local_position
-            vehicle_roll = self.vehicle_roll
-            vehicle_pitch = self.vehicle_pitch
-            attitude_timestamp_us = self.vehicle_attitude_timestamp_us
-        values = (
-            position.x,
-            position.y,
-            position.z,
-            position.heading,
-            vehicle_roll,
-            vehicle_pitch,
-        )
-        if not all(math.isfinite(value) for value in values):
-            return None
-        if not getattr(position, 'xy_valid', True) or not getattr(position, 'z_valid', True):
-            return None
-        if not getattr(position, 'heading_good_for_control', True):
-            return None
-        if not getattr(position, 'xy_global', True) and not self.widecam_local_reference_warned:
+        """Keep raw ingress and position history on the bridged sample clock."""
+        if not self._check_timebase():
+            return
+        with self._state_lock:
+            expected_context = self._pose_context_locked()
+        received_ns = self.get_clock().now().nanoseconds
+        sample_ns = px4_sample_timestamp_ns(vehicle_local_position)
+        if not self._px4_sample_in_ingress_window(sample_ns, received_ns):
             self.get_logger().warn(
-                "PX4 xy_global is false: wide-camera targets are only valid in the EKF local NED frame, "
-                "not as WGS84 global coordinates."
+                "PX4位置缺少可信timestamp_sample或采样时间过期/在未来。",
+                throttle_duration_sec=2,
             )
+            return
+        reset_state = self._position_reset_state(vehicle_local_position)
+        sample = position_sample_from_message(
+            vehicle_local_position, received_ns,
+            require_heading=not self._sim_heading_bootstrap_active(),
+        )
+        with self._state_lock:
+            changed = reset_state != self._received_pose.reset_state
+            if not changed:
+                accepted = self._accept_position_sample_locked(
+                    vehicle_local_position, sample, sample_ns, received_ns, expected_context,
+                )
+        if changed:
+            with self._position_commit_lock:
+                with self._state_lock:
+                    accepted = self._accept_position_sample_locked(
+                        vehicle_local_position, sample, sample_ns, received_ns, expected_context,
+                    )
+        if accepted:
+            self._wake_pending_target_observation()
+
+    def _wake_pending_target_observation(self):
+        # A new target observation tries its own initial pairing. If pose
+        # ingress beats it to the lock, the new sample is already in history.
+        with self._state_lock:
+            pending = self._pending_observation is not None
+        if pending:
+            self._target_pose_guard.trigger()
+
+    def _accept_position_sample_locked(self, msg, sample, sample_ns, received_ns, expected_context):
+        if (
+            self._sync_reset_pending or self._pose_context_locked() != expected_context
+            or sample_ns < self._reference_min_sample_ns
+            or sample_ns <= self._last_position_sample_ns
+            or not self._px4_sample_in_ingress_window(sample_ns, self.get_clock().now().nanoseconds)
+        ):
+            return False
+        old = self._received_pose
+        reset_state = self._position_reset_state(msg)
+        changed = reset_state != old.reset_state
+        self._received_pose = replace(
+            old, position=msg, position_received_ns=received_ns, reset_state=reset_state,
+            ned_epoch=old.ned_epoch + int(changed),
+            z_reset_epoch=old.z_reset_epoch + int(reset_state[1] != old.reset_state[1]),
+            sequence=old.sequence + 1,
+        )
+        if changed:
+            self._reset_sync_locked("PX4 NED reference reset", sample_ns)
+        self._last_position_sample_ns = sample_ns
+        if sample is not None:
+            self._pose_sync.add_position(
+                sample, self._pose_context_locked(),
+                require_heading=not self._sim_heading_bootstrap_active(),
+            )
+        return True
+
+    def _capture_widecam_pose_snapshot(self, sample_ns, context):
+        """Match the simulated exposure time to bracketing PX4 samples."""
+        matched = self._pose_sync.match(
+            sample_ns, context, max_sample_ns=self.get_clock().now().nanoseconds,
+        ).pose
+        if matched is None:
+            return None
+        if max(matched.position_support_ns, matched.attitude_support_ns) > self.widecam_pose_support_ns:
+            return None
+        source = matched.source_position
+        if not getattr(source, 'xy_global', True) and not self.widecam_local_reference_warned:
+            self.get_logger().warn("广角建图使用PX4本地NED，当前无全局坐标参考。")
             self.widecam_local_reference_warned = True
-
-        timestamp_us = (getattr(position, 'timestamp_sample', 0) or
-                        getattr(position, 'timestamp', 0))
-        if attitude_timestamp_us is None:
-            return None
-        if (timestamp_us and
-                abs(timestamp_us - attitude_timestamp_us) >
-                self.widecam_pose_attitude_skew_us):
-            return None
-
-        vx = getattr(position, 'vx', float('nan'))
-        vy = getattr(position, 'vy', float('nan'))
-        horizontal_speed = None
-        if math.isfinite(vx) and math.isfinite(vy):
-            horizontal_speed = math.hypot(vx, vy)
-
+        x, y, z = matched.position
         return {
-            'x': float(position.x),
-            'y': float(position.y),
-            'z': float(position.z),
-            'yaw': float(position.heading),
-            'roll': float(vehicle_roll),
-            'pitch': float(vehicle_pitch),
-            'horizontal_speed': horizontal_speed,
-            'timestamp_us': timestamp_us,
-            'reset_state': (
-                getattr(position, 'xy_reset_counter', 0),
-                getattr(position, 'z_reset_counter', 0),
-                getattr(position, 'heading_reset_counter', 0),
-            ),
+            'x': x,
+            'y': y,
+            'z': z,
+            'yaw': matched.heading,
+            'roll': matched.roll,
+            'pitch': matched.pitch,
+            'horizontal_speed': math.hypot(*matched.velocity[:2]) if matched.velocity_valid else None,
+            'timestamp_us': sample_ns // 1000,
+            'reset_state': self._position_reset_state(source),
         }
 
     def vehicle_status_callback(self, vehicle_status):
         """Callback function for vehicle_status topic subscriber."""
         # ===== 新增：首次收到数据时打印日志 =====
-        if self.vehicle_status.nav_state == 0 and vehicle_status.nav_state != 0:
+        with self._state_lock:
+            first_status = self._received_vehicle_status.timestamp == 0
+            self._received_vehicle_status = vehicle_status
+        if first_status and vehicle_status.timestamp != 0:
             self.get_logger().info(
-                f"飞控已连接! nav_state={vehicle_status.nav_state}, "
+                f"首次收到带有效时间戳的飞控状态: nav_state={vehicle_status.nav_state}, "
                 f"arming_state={vehicle_status.arming_state}"
             )
-        self.vehicle_status = vehicle_status
     def vehicle_odometry_callback(self, msg: VehicleOdometry):
-        """Callback to get the drone's full attitude (roll, pitch, yaw)."""
-        # PX4 odometry msg.q is [w, x, y, z]
-        # Scipy Rotation needs [x, y, z, w]
-        q = np.array([msg.q[1], msg.q[2], msg.q[3], msg.q[0]], dtype=float)
-        if not np.all(np.isfinite(q)) or np.linalg.norm(q) < 1e-6:
+        """Store full NED quaternion samples independently of position samples."""
+        if not self._check_timebase():
             return
-        q /= np.linalg.norm(q)
-
-        # 从四元数转换为欧拉角 (roll, pitch, yaw)，单位是弧度
-        vehicle_roll, vehicle_pitch, _ = R.from_quat(q).as_euler(
-            'xyz', degrees=False
-        )
-        with self._pose_lock:
-            self.vehicle_roll = vehicle_roll
-            self.vehicle_pitch = vehicle_pitch
-            self.vehicle_attitude_timestamp_us = (
-                getattr(msg, 'timestamp_sample', 0) or getattr(msg, 'timestamp', 0)
+        with self._state_lock:
+            expected_context = self._pose_context_locked()
+        received_ns = self.get_clock().now().nanoseconds
+        sample_ns = px4_sample_timestamp_ns(msg)
+        if not self._px4_sample_in_ingress_window(sample_ns, received_ns):
+            self.get_logger().warn(
+                "PX4姿态缺少可信timestamp_sample或采样时间过期/在未来。",
+                throttle_duration_sec=2,
             )
-        # Yaw我们继续使用更稳定的 vehicle_local_position.heading
+            return
+        sample = attitude_sample_from_message(msg, received_ns)
+        roll = pitch = math.nan
+        if sample is not None:
+            q = sample.quaternion
+            roll, pitch, _ = R.from_quat([q[1], q[2], q[3], q[0]]).as_euler('xyz')
+        with self._state_lock:
+            old_counter = self._received_pose.attitude_reset_counter
+            changed = old_counter is not None and old_counter != int(getattr(msg, 'reset_counter', 0))
+            if not changed:
+                accepted = self._accept_attitude_sample_locked(
+                    msg, sample, sample_ns, received_ns, roll, pitch, expected_context,
+                )
+        if changed:
+            with self._position_commit_lock:
+                with self._state_lock:
+                    accepted = self._accept_attitude_sample_locked(
+                        msg, sample, sample_ns, received_ns, roll, pitch, expected_context,
+                    )
+        if accepted:
+            self._wake_pending_target_observation()
 
+    def _accept_attitude_sample_locked(self, msg, sample, sample_ns, received_ns, roll, pitch, expected_context):
+        if (
+            self._sync_reset_pending or self._pose_context_locked() != expected_context
+            or sample_ns < self._reference_min_sample_ns
+            or sample_ns <= self._last_attitude_sample_ns
+            or not self._px4_sample_in_ingress_window(sample_ns, self.get_clock().now().nanoseconds)
+        ):
+            return False
+        reset_counter = int(getattr(msg, 'reset_counter', 0))
+        old = self._received_pose
+        changed = old.attitude_reset_counter is not None and old.attitude_reset_counter != reset_counter
+        self._received_pose = replace(
+            old, attitude_reset_counter=reset_counter,
+            attitude_epoch=old.attitude_epoch + int(changed),
+            attitude_received_ns=received_ns, attitude_timestamp_us=sample_ns // 1000,
+            roll=roll, pitch=pitch, sequence=old.sequence + 1,
+        )
+        if changed:
+            self._reset_sync_locked("PX4 attitude reference reset", sample_ns)
+        self._last_attitude_sample_ns = sample_ns
+        if sample is not None:
+            self._pose_sync.add_attitude(sample, self._pose_context_locked())
+        return True
 
     def arm(self):
         """Send an arm command to the vehicle."""
@@ -914,31 +1542,33 @@ class OffboardControl(Node):
         self.publish_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_RETURN_TO_LAUNCH)
         self.get_logger().info("Switching to Return-to-Launch (RTL) mode")
 
-    def publish_offboard_control_heartbeat_signal(self):
-        """Publish the offboard control mode."""
-        msg = OffboardControlMode()
-        msg.position = True
-        msg.velocity = False
-        msg.acceleration = False
-        msg.attitude = False
-        msg.body_rate = False
-        msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
-        self.offboard_control_mode_publisher.publish(msg)
-
-    def offboard_heartbeat_timer_callback(self):
-        """Publish the existing unconditional heartbeat on an isolated timer."""
-        self.publish_offboard_control_heartbeat_signal()
-
     def publish_position_setpoint(self, x: float, y: float, z: float):
         """Publish the trajectory setpoint."""
+        if not self._check_timebase():
+            return
         msg = TrajectorySetpoint()
         msg.position = [x, y, z]
-        if self.init_yaw is None:
+        if self._sim_heading_bootstrap_active():
+            msg.yaw = math.nan
+        elif self.init_yaw is None:
             msg.yaw = 0.00
         else:
             msg.yaw = self.init_yaw  # (90 degree)
         msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
-        self.trajectory_setpoint_publisher.publish(msg)
+        with self._position_commit_lock:
+            with self._state_lock:
+                pose = self._received_pose
+                valid = (
+                    not self._sync_reset_pending
+                    and self._control_pose_snapshot.synchronized
+                    and self._session_epoch == self._control_target_snapshot.session_epoch
+                    and pose.ned_epoch == self._control_ned_epoch
+                    and pose.time_epoch == self._control_time_epoch
+                    and pose.attitude_epoch == self._control_attitude_epoch
+                )
+            if not valid:
+                return
+            self.trajectory_setpoint_publisher.publish(msg)
 
     def publish_vehicle_command(self, command, **params) -> None:
         """Publish a vehicle command."""
@@ -961,90 +1591,295 @@ class OffboardControl(Node):
 
         # <<< 新增：重写 destroy_node 方法以进行清理 >>>
     def destroy_node(self):
-        """在节点关闭前，执行必要的清理工作。"""
-        self.get_logger().info("节点正在关闭，执行清理程序...")
-        # 清理视觉控制器（保存视频）
-        if self.vision_controller:
-            self.vision_controller.cleanup()
-        # 关闭日志文件
-        if hasattr(self, 'pixel_log_file') and not self.pixel_log_file.closed:
-            self.pixel_log_file.close()
-            self.get_logger().info("像素日志文件已关闭。")
-        # # 清理摄像头
-        if self.cap and self.cap.isOpened():
-            self.cap.release()
-        # 关闭所有OpenCV窗口
+        self.heartbeat.destroy_node()
+        self.vision_controller.cleanup()
+        if self.drop_eval_file is not None:
+            self.drop_eval_file.close()
         if self.show_video:
             try:
                 cv2.destroyAllWindows()
             except cv2.error:
                 pass
-        # 调用父类的方法完成ROS节点的销毁
-        self.get_logger().info("清理完成，节点已关闭。")
+        self.servo_control.destroy_node()
         return super().destroy_node()
 
-    def find_video_device_by_name(self,name_hint="USB Camera"):
-    # (This function remains unchanged)
-        try:
-            result = subprocess.run(["v4l2-ctl", "--list-devices"], capture_output=True, text=True, check=True)
-        except (FileNotFoundError, subprocess.CalledProcessError): return None
-        lines = result.stdout.splitlines()
-        matched_device_name = False
-        for line in lines:
-            if name_hint in line: matched_device_name = True
-            elif matched_device_name and "/dev/video" in line:
-                match = re.search(r"(/dev/video\d+)", line)
-                if match: return match.group(1)
-        return None
 
-    def camera_timer_callback(self):
-        """Capture one USB frame without blocking mission or heartbeat callbacks."""
-        try:
-            ret, frame = self.cap.read()
-        except cv2.error as exc:
-            self.get_logger().warn(
-                f"无法捕获图像: {exc}", throttle_duration_sec=2
-            )
+
+
+
+
+
+    def _configure_drop_evaluation(self, args):
+        self.drop_eval_enabled = args.simulated_drop_evaluation
+        self.latest_drop_evaluation = None
+        self.drop_eval_file = None
+        if not self.drop_eval_enabled:
             return
-        if not ret:
-            self.get_logger().warn("无法捕获图像", throttle_duration_sec=2)
+        self.drop_evaluator = KinematicDropEvaluator(
+            hit_radius_m=args.sim_drop_hit_radius,
+            gravity_mps2=args.sim_drop_gravity,
+            wind_north_mps=args.sim_drop_wind_north,
+            wind_east_mps=args.sim_drop_wind_east,
+        )
+        self.sim_drop_ground_z = args.sim_drop_ground_z
+        self.sim_drop_target_max_age = args.sim_drop_target_max_age
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        drop_eval_dir = os.path.expanduser(args.drop_eval_log_dir)
+        self.drop_eval_path = os.path.join(drop_eval_dir, f'simulated_drop_eval_{timestamp}.csv')
+        try:
+            os.makedirs(drop_eval_dir, exist_ok=True)
+            self.drop_eval_file = open(self.drop_eval_path, 'w', newline='', encoding='utf-8')
+        except OSError as error:
+            self.get_logger().error(f"无法创建虚拟投放评估 CSV {self.drop_eval_path}：{error}")
             return
+        self.drop_eval_writer = csv.DictWriter(
+            self.drop_eval_file,
+            fieldnames=[
+                'timestamp_sec', 'drop_number', 'reason', 'target_name', 'target_age_s',
+                'alignment_complete', 'ground_plane_source', 'ground_down_m',
+                'status', 'hit', 'flight_time_s',
+                'release_north_m', 'release_east_m', 'release_down_m',
+                'impact_north_m', 'impact_east_m',
+                'target_north_m', 'target_east_m', 'radial_error_m', 'hit_radius_m', 'message',
+            ],
+        )
+        try:
+            self.drop_eval_writer.writeheader()
+            self.drop_eval_file.flush()
+        except OSError as error:
+            self.get_logger().error(f"无法写入虚拟投放评估 CSV 表头：{error}")
+        self.get_logger().info(f"虚拟投放评估结果文件: {self.drop_eval_path}")
 
-        # OpenCV USB 帧没有曝光时间戳，这里记录的是 read() 返回后的主机接收时刻。
-        frame_received_ros_time_ns = self.get_clock().now().nanoseconds
-        frame_received_monotonic_ns = time.monotonic_ns()
-        frame_pose = self._capture_widecam_pose_snapshot()
-        if frame_pose is not None:
-            frame_pose = dict(frame_pose)
-            frame_pose['frame_received_ros_time_ns'] = frame_received_ros_time_ns
-            frame_pose['frame_received_monotonic_ns'] = frame_received_monotonic_ns
-
-        # 图像、采集时间、拍摄位姿和序号必须原子更新。
+    def image_callback(self, msg: Image):
+        """Queue capture timestamps until the corresponding PX4 pose is available."""
+        stamp = msg.header.stamp
+        sample_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        now_ns = self.get_clock().now().nanoseconds
+        age_ns = now_ns - sample_ns
+        if sample_ns <= 0 or not -100_000_000 <= age_ns <= self.image_timeout_sec * 1e9:
+            return
+        try:
+            frame = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+        except Exception as error:
+            self.get_logger().error(f"无法转换仿真图像: {error}", throttle_duration_sec=2)
+            return
+        with self._state_lock:
+            context = self._pose_context_locked()
         with self._frame_lock:
-            self.latest_frame = frame
-            self.latest_frame_pose_snapshot = frame_pose
-            self.latest_frame_received_time_ns = frame_received_ros_time_ns
-            self.latest_frame_monotonic_ns = frame_received_monotonic_ns
+            if context != self._widecam_frame_context:
+                self._widecam_frames.clear()
+                self.latest_frame_sample_ns = None
+                self._widecam_frame_context = context
+            if self.latest_frame_sample_ns is not None and sample_ns <= self.latest_frame_sample_ns:
+                return
+            self.latest_frame_sample_ns = sample_ns
             self.latest_frame_sequence += 1
+            self._widecam_frames.append(WideCameraFrame(self.latest_frame_sequence, sample_ns, frame, context))
+
+    def _latest_depth_target_and_dropper_world(self, require_fresh=True):
+        snapshot = self._control_target_snapshot
+        if (
+            snapshot.anchor_ned is None or snapshot.anchor_observed_at_s is None
+            or snapshot.last_observation_at_s is None
+        ):
+            return None
+        now_s = self.get_clock().now().nanoseconds / 1e9
+        target_age_s = now_s - snapshot.anchor_observed_at_s
+        stream_age_s = now_s - snapshot.last_observation_at_s
+        if not math.isfinite(target_age_s) or target_age_s < 0.0:
+            return None
+        if require_fresh and (
+            target_age_s > self.sim_drop_target_max_age
+            or not 0.0 <= stream_age_s <= self.sim_drop_target_max_age
+        ):
+            return None
+        target_ned = np.asarray(snapshot.anchor_ned, dtype=float)
+        dropper_ned = self._current_dropper_ned()
+        if dropper_ned is None or not np.all(np.isfinite(target_ned)) or not np.all(np.isfinite(dropper_ned)):
+            return None
+        return target_ned, dropper_ned, target_age_s
+
+    def vehicle_land_detected_callback(self, vehicle_land_detected):
+        """Callback function for vehicle_land_detected topic subscriber."""
+        self.vehicle_land_detected = vehicle_land_detected
 
 
-    def drop_payload(self, drop_number: int):
+    def publish_mission_state(self):
+        """Publish the current high-level mission state for logging/debug tools."""
+        msg = String()
+        description = MISSION_STATE_DESCRIPTIONS.get(self.mission_state, "未知阶段")
+        msg.data = f"{self.mission_state.name}|{description}"
+        self.mission_state_publisher.publish(msg)
+
+
+    def request_rtl_once(self):
+        """Request RTL once, then stop owning the flight mode from this node."""
+        if not self.rtl_request_sent:
+            self.return_to_launch()
+            self.rtl_request_sent = True
+            self.get_logger().info("已发送一次 RTL 请求，停止 Offboard 模式命令与轨迹控制。")
+
+
+    def handle_rtl_state(self) -> bool:
+        """
+        Let PX4 own RTL after mission completion or failsafe-triggered RTL.
+        Returns True when the control loop should skip all Offboard outputs.
+        """
+        nav_state = self.vehicle_status.nav_state
+
+        if nav_state == VehicleStatus.NAVIGATION_STATE_AUTO_RTL and self.mission_state not in (
+            MissionState.REQUEST_RTL,
+            MissionState.RTL_ACTIVE,
+            MissionState.DONE,
+        ):
+            self.mission_state = MissionState.RTL_ACTIVE
+            self.rtl_request_sent = True
+            self.get_logger().warn("检测到 PX4 已进入 AUTO_RTL，停止 Offboard 重试并交由 PX4 返航。")
+
+        if self.mission_state == MissionState.REQUEST_RTL:
+            self.request_rtl_once()
+            if nav_state == VehicleStatus.NAVIGATION_STATE_AUTO_RTL:
+                self.mission_state = MissionState.RTL_ACTIVE
+                self.rtl_active_logged = False
+            else:
+                self.get_logger().info(
+                    f"等待 PX4 进入 AUTO_RTL，当前 nav_state={nav_state}；不再重发 Offboard。",
+                    throttle_duration_sec=2,
+                )
+            return True
+
+        if self.mission_state == MissionState.RTL_ACTIVE:
+            if not self.rtl_active_logged:
+                self.get_logger().info("PX4 RTL 已接管；等待返航/降落完成。")
+                self.rtl_active_logged = True
+
+            if (
+                self.vehicle_land_detected.landed
+                or self.vehicle_status.arming_state == VehicleStatus.ARMING_STATE_DISARMED
+            ):
+                self.mission_state = MissionState.DONE
+                self.get_logger().info("检测到已降落或已解锁，任务状态切换为 DONE。")
+            return True
+
+        if self.mission_state == MissionState.DONE:
+            if not self.done_logged:
+                self.get_logger().info("任务已完成，保持静默，不再发送飞控指令。")
+                self.done_logged = True
+            return True
+
+        return False
+
+
+    def _current_target_name(self):
+        if 0 <= self.current_target_index < len(self.mission_targets_ned):
+            return self.mission_targets_ned[self.current_target_index].get('name', 'UNKNOWN')
+        return 'UNKNOWN'
+
+
+    def _evaluate_simulated_drop(self, drop_number, reason):
+        """Evaluate one virtual payload release and persist a reproducible row."""
+        target_name = self._current_target_name()
+        target_data = self._latest_depth_target_and_dropper_world(require_fresh=True)
+        target_age_s = None
+        ground_plane_source = 'unavailable'
+        ground_down_m = None
+
+        if target_data is None:
+            result = self.drop_evaluator.unavailable(
+                'NO_FRESH_DEPTH_TARGET',
+                'No fresh depth-camera target was available at the virtual release instant.',
+            )
+        else:
+            target_ned, dropper_ned, target_age_s = target_data
+            velocity_ned = np.array([
+                self.vehicle_local_position.vx,
+                self.vehicle_local_position.vy,
+                self.vehicle_local_position.vz,
+            ], dtype=float)
+            if not np.all(np.isfinite(velocity_ned)):
+                result = self.drop_evaluator.unavailable(
+                    'NO_VALID_VELOCITY',
+                    'PX4 local NED velocity was invalid at the virtual release instant.',
+                )
+            else:
+                if self.sim_drop_ground_z is None:
+                    ground_down_m = float(target_ned[2])
+                    ground_plane_source = 'depth_target'
+                else:
+                    ground_down_m = self.sim_drop_ground_z
+                    ground_plane_source = 'configured'
+                result = self.drop_evaluator.evaluate(
+                    dropper_ned,
+                    velocity_ned,
+                    target_ned,
+                    ground_down_m,
+                )
+
+        row = {
+            'timestamp_sec': f'{time.time():.6f}',
+            'drop_number': drop_number,
+            'reason': reason,
+            'target_name': target_name,
+            'target_age_s': '' if target_age_s is None else f'{target_age_s:.6f}',
+            'alignment_complete': self.second_alignment_complete,
+            'ground_plane_source': ground_plane_source,
+            'ground_down_m': '' if ground_down_m is None else f'{ground_down_m:.6f}',
+            **result.as_dict(),
+        }
+        self.latest_drop_evaluation = row
+        if self.drop_eval_file is not None:
+            try:
+                self.drop_eval_writer.writerow(row)
+                self.drop_eval_file.flush()
+            except OSError as error:
+                self.get_logger().error(f"无法写入第 {drop_number} 次虚拟投放评估 CSV：{error}")
+
+        radial_error_text = (
+            'nan'
+            if result.radial_error_m is None
+            else f'{result.radial_error_m:.3f}'
+        )
+        result_message = String()
+        result_message.data = (
+            f'drop={drop_number}|target={target_name}|reason={reason}|status={result.status}|'
+            f'hit={result.hit}|radial_error_m={radial_error_text}'
+        )
+        self.simulated_drop_result_publisher.publish(result_message)
+        if result.status == 'HIT':
+            self.get_logger().info(
+                f"虚拟投放 #{drop_number} 命中 '{target_name}'："
+                f"落点误差 {result.radial_error_m:.3f}m <= {result.hit_radius_m:.3f}m。"
+            )
+        elif result.status == 'MISS':
+            self.get_logger().warn(
+                f"虚拟投放 #{drop_number} 未命中 '{target_name}'："
+                f"落点误差 {result.radial_error_m:.3f}m > {result.hit_radius_m:.3f}m。"
+            )
+        else:
+            self.get_logger().warn(
+                f"虚拟投放 #{drop_number} 无法判定精确落点：{result.status}。"
+            )
+
+
+    def drop_payload(self, drop_number: int, reason: str = 'unspecified'):
         """
         启动指定编号的多步骤投水序列。
         这个函数只负责启动，不负责管理过程。
         """
         if self.current_dropping_state[drop_number] == DroppingState.IDLE:
             self.get_logger().info(f"启动第 {drop_number} 次投水序列...")
+            if self.drop_eval_enabled:
+                try:
+                    self._evaluate_simulated_drop(drop_number, reason)
+                except Exception as error:
+                    self.get_logger().error(f"写入第 {drop_number} 次虚拟投放评估失败：{error}")
+            self.get_logger().info(f"第 {drop_number} 次投水 - 步骤 1: (0, 0)")
             if drop_number == 1 :
-            # 第一次投水：MAIN6（param2）打开，MAIN5保持归中
-                self.get_logger().info(f"第 {drop_number} 次投水 - 步骤 1: MAIN5=0.0, MAIN6=1.0")
-                self.servo_control.publish_dual_actuator_command(-1.0, -1.0)   # ← 改用同步控制  
-                  
-            elif drop_number == 2 :
-            # 第二次投水：MAIN5（param1）打开，MAIN6反向打开
-                self.get_logger().info(f"第 {drop_number} 次投水 - 步骤 1: MAIN5=1.0, MAIN6=-1.0")
-                self.servo_control.publish_dual_actuator_command(1.0, 0.0)  # ← 改用同步控制，同时达到(1.0, 0.0)
+                self.servo_control.open_servo(0.0, 1.0)
+            elif drop_number ==2 :
+                self.servo_control.open_servo(0.0, -1.0)
             self.current_dropping_state[drop_number] = DroppingState.STEP_1_COMMANDED
+            # 使用ROS 2的时钟
             self.last_servo_command_time[drop_number] = self.get_clock().now()
 
     def manage_dropping_sequence(self, drop_number: int) -> bool:
@@ -1068,45 +1903,40 @@ class OffboardControl(Node):
         # 这里使用您在ServoTester中验证过的舵机指令
         if state == DroppingState.STEP_1_COMMANDED:
             if drop_number == 1:
-                self.servo_control.publish_dual_actuator_command(-1.0, -1.0)  # ← 改用同步控制
+                self.servo_control.open_servo(0.0, 1.0)
             else: # drop_number == 2
-                self.servo_control.publish_dual_actuator_command(1.0, 0.0)  # ← 改用同步控制，同时达到(1.0, -1.0)
+                self.servo_control.open_servo(0.0, -1.0)
             self.current_dropping_state[drop_number] = DroppingState.STEP_2_COMMANDED
             self.last_servo_command_time[drop_number] = self.get_clock().now()
 
         elif state == DroppingState.STEP_2_COMMANDED:
-            self.servo_control.publish_dual_actuator_command(0.0, 0.0)  # ← 改用同步控制
+            self.servo_control.open_servo(0.0, 0.0)
             self.current_dropping_state[drop_number] = DroppingState.STEP_3_COMMANDED
             self.last_servo_command_time[drop_number] = self.get_clock().now()
 
         elif state == DroppingState.STEP_3_COMMANDED:
             if drop_number == 1:
-                self.servo_control.publish_dual_actuator_command(-1.0, 0.0)  # ← 改用同步控制
+                self.servo_control.open_servo(1.0, 0.0)
             else: # drop_number == 2
-                self.servo_control.publish_dual_actuator_command(1.0, 1.0)  # ← 改用同步控制，同时达到(1.0, -1.0)
+                self.servo_control.open_servo(-1.0, 0.0)
             self.current_dropping_state[drop_number] = DroppingState.STEP_4_COMMANDED
             self.last_servo_command_time[drop_number] = self.get_clock().now()
 
         elif state == DroppingState.STEP_4_COMMANDED:
-            self.servo_control.publish_dual_actuator_command(0.0, 0.0)  # ← 改用同步控制
+            self.servo_control.open_servo(0.0, 0.0)
             self.get_logger().info(f"第 {drop_number} 次投水序列完成。")
             self.current_dropping_state[drop_number] = DroppingState.COMPLETED
             return True
 
         return False
 
-    def takeoff_relative(self): # 不再需要 relative_height 参数
-        """
-        飞向预先计算好的目标起飞高度。
-        这个函数假定 self.takeoff_target_height 和 self.init_yaw 等已经被设置。
-        """
+    def takeoff_relative(self):
+        """Climb to the takeoff altitude while holding the recorded local XY."""
         if self.takeoff_target_height is None:
             self.get_logger().error("takeoff_relative 被调用，但目标起飞高度未设置！")
             return
 
-        # 直接命令无人机飞到（初始x, 初始y, 目标z）
-        # fly_to_position_FRD2NED 会自动使用 self.initial_x, self.initial_y, self.init_yaw
-        self.fly_to_position_FRD2NED(0.0, 0.0, self.takeoff_target_height)
+        self.publish_position_setpoint(self.initial_x, self.initial_y, self.takeoff_target_height)
 
     def takeoff_height_check(self):
         """
@@ -1123,6 +1953,13 @@ class OffboardControl(Node):
         if self.log_counter % 25 == 0:
             self.get_logger().info(f"当前高度：{current_height:.2f} 米，目标高度：{self.takeoff_target_height:.2f} 米，高度误差：{height_error:.2f} 米")
         if height_error < self.takeoff_threshold:
+            if self._sim_heading_bootstrap_active():
+                if not self._precision_pose_is_current():
+                    self.get_logger().info(
+                        "已到达起飞高度，保持原位等待PX4完成航向对齐。", throttle_duration_sec=2,
+                    )
+                    return False
+                self.init_yaw = self.vehicle_local_position.heading
             self.is_AtTakeoffHeight = True
 
     def calculate_drop_area_once(self, x):
@@ -1165,6 +2002,9 @@ class OffboardControl(Node):
 
     def first_alignment_check(self, target_x, target_y):
         """Check first alignment with the target."""
+        if not self._precision_pose_is_current():
+            self.first_alignment_checker.reset()
+            return
         current_x = self.vehicle_local_position.x
         current_y = self.vehicle_local_position.y
         is_align_now = self.first_alignment_checker.check(
@@ -1174,15 +2014,23 @@ class OffboardControl(Node):
             target_y=target_y
 )
         if is_align_now:
-            self.first_alignment_complete = True
-            self._pause_alignment_timeout('first')
-            self.second_align_start_timestamp = None
-            self.second_align_accumulated_s = 0.0
-            self.second_alignment_checker.reset()
+            if not self._check_timebase():
+                return
+            with self._position_commit_lock:
+                if not self._alignment_commit_is_current():
+                    return
+                self.first_alignment_complete = True
+                self._pause_alignment_timeout('first')
+                self.second_align_start_timestamp = None
+                self.second_align_accumulated_s = 0.0
+                self.second_alignment_checker.reset()
             self.get_logger().info("------------------------first对准完成！------------------------")
 
     def second_alignment_check(self, target_x, target_y):
         """Check second alignment with the target."""
+        if not self._precision_pose_is_current():
+            self.second_alignment_checker.reset()
+            return
         is_align_now = self.second_alignment_checker.check(
     current_x=self.vehicle_local_position.x,
     current_y=self.vehicle_local_position.y,
@@ -1190,8 +2038,13 @@ class OffboardControl(Node):
             target_y=target_y
         )
         if is_align_now:
-            self.second_alignment_complete = True
-            self._pause_alignment_timeout('second')
+            if not self._check_timebase():
+                return
+            with self._position_commit_lock:
+                if not self._alignment_commit_is_current():
+                    return
+                self.second_alignment_complete = True
+                self._pause_alignment_timeout('second')
             self.get_logger().info("-------------------------second对准完成！------------------------")
 
     def fly_to_position_FRD2NED(self,x,y,z):
@@ -1233,7 +2086,10 @@ class OffboardControl(Node):
 
     def _local_position_reset_state(self):
         """Return PX4 counters identifying the current local NED reference."""
-        position = self.vehicle_local_position
+        return self._position_reset_state(self.vehicle_local_position)
+
+    @staticmethod
+    def _position_reset_state(position):
         return (
             int(getattr(position, 'xy_reset_counter', 0)),
             int(getattr(position, 'z_reset_counter', 0)),
@@ -1336,13 +2192,15 @@ class OffboardControl(Node):
         self.last_target_update_time = None
         self.last_confident_target_update_time = None
         self.last_target_measurement_time_s = None
-        self.target_anchor_tracker.reset()
         self.target_anchor_jump_pending = False
         self.target_stream_discontinuity_pending = False
         self.target_anchor_reset_state = self._local_position_reset_state()
         self.alignment_target_was_fresh = False
         self.final_alignment_started_at_s = (
             self.get_clock().now().nanoseconds / 1e9
+        )
+        self._reset_target_context(
+            self.is_final_aligning, self.final_alignment_started_at_s,
         )
         self.reached_align_height = False
         self._reset_active_alignment_tracking(reason, reset_timeout=True)
@@ -1402,12 +2260,10 @@ class OffboardControl(Node):
         self.last_confident_target_update_time = None
         self.last_target_measurement_time_s = None
         self.final_alignment_started_at_s = None
-        self.target_anchor_tracker.reset()
         self.target_anchor_jump_pending = False
         self.target_stream_discontinuity_pending = False
         self.target_anchor_reset_state = None
         self.alignment_target_was_fresh = False
-        self.last_logged_target_observation_sequence = -1
         self.last_found_x_NED = None
         self.last_found_y_NED = None
         self.last_found_z_NED = None
@@ -1420,7 +2276,7 @@ class OffboardControl(Node):
         # 重置TARGETING_CYCLE的内部状态
         self.is_navigating_to_target = False
         self.is_descending_for_drop = False
-        self.is_final_aligning = False
+        self._deactivate_final_alignment()
 
         self.is_drop_initiated_for_current_target = False
 
@@ -1455,14 +2311,10 @@ class OffboardControl(Node):
         self.last_target_update_time = None
         self.last_confident_target_update_time = None
         self.last_target_measurement_time_s = None
-        self.target_anchor_tracker.reset()
         self.target_anchor_jump_pending = False
         self.target_stream_discontinuity_pending = False
         self.target_anchor_reset_state = self._local_position_reset_state()
         self.alignment_target_was_fresh = False
-        self.last_logged_target_observation_sequence = (
-            self.target_observation_sequence
-        )
         self.integral_x = 0.0
         self.integral_y = 0.0
         self.last_error_x = 0.0
@@ -1475,6 +2327,7 @@ class OffboardControl(Node):
         )
         self.is_navigating_to_target = False
         self.is_final_aligning = True
+        self._reset_target_context(True, self.final_alignment_started_at_s)
 
     def _start_smooth_move(self, end_pos_ned: tuple):
         """
@@ -1532,6 +2385,8 @@ class OffboardControl(Node):
         """Adjust drone position towards the current target."""
         now = self.get_clock().now()
         now_s = now.nanoseconds / 1e9
+        if not self._refresh_control_target_snapshot(now_s):
+            return
 
         current_reset_state = self._local_position_reset_state()
         if (
@@ -1548,9 +2403,13 @@ class OffboardControl(Node):
 
         is_target_valid = False
         receive_age_s = math.inf
-        measurement_age_s = self.target_anchor_tracker.latest_observation_age_s(
-            now_s
+        snapshot = self._control_target_snapshot
+        measurement_age_s = (
+            math.inf if snapshot.measurement_ns is None
+            else (now.nanoseconds - snapshot.measurement_ns) / 1e9
         )
+        if not math.isfinite(measurement_age_s) or measurement_age_s < 0.0:
+            measurement_age_s = math.inf
         if self.target_position and self.last_target_update_time:
             receive_age_s = (
                 now - self.last_target_update_time
@@ -1575,44 +2434,16 @@ class OffboardControl(Node):
                     )
                 )
 
-        old_anchor = self.target_anchor_tracker.anchor_ned
-        self.target_anchor_tracker.refresh(now_s)
-        new_anchor = self.target_anchor_tracker.anchor_ned
-        if old_anchor is not None and new_anchor is not None and old_anchor != new_anchor:
-            anchor_jump = math.hypot(
-                new_anchor[0] - old_anchor[0],
-                new_anchor[1] - old_anchor[1],
-            )
-            if anchor_jump >= self.second_alignment_checker.threshold:
-                self.target_anchor_jump_pending = True
-
         p_dropper_in_world = self._current_dropper_ned()
         has_active_anchor = (
-            self.target_anchor_tracker.is_active(now_s)
+            snapshot.anchor_ned is not None
+            and measurement_age_s <= self.target_anchor_tracker.hold_duration_s
             and p_dropper_in_world is not None
         )
-        alignment_data_valid = is_target_valid and has_active_anchor
-
-        if self.target_stream_discontinuity_pending:
-            self._reset_active_alignment_tracking(
-                "目标观测时间不连续：重新开始连续对准计时。",
-                reset_timeout=True,
-            )
-            self.target_stream_discontinuity_pending = False
-            self.alignment_target_was_fresh = False
-            self.target_anchor_jump_pending = False
-        elif self.alignment_target_was_fresh and not alignment_data_valid:
-            self._reset_active_alignment_tracking(
-                "目标观测中断：重置连续对准计时，但短时继续追踪固定NED锚点。"
-            )
-            self.target_anchor_jump_pending = False
-        elif alignment_data_valid and self.target_anchor_jump_pending:
-            self._reset_active_alignment_tracking(
-                "最高置信度目标锚点发生明显变化：重新开始连续对准计时。",
-                reset_timeout=True,
-            )
-            self.target_anchor_jump_pending = False
-        self.alignment_target_was_fresh = alignment_data_valid
+        alignment_data_valid = (
+            is_target_valid and has_active_anchor and self._precision_pose_is_current()
+        )
+        self._consume_target_events(alignment_data_valid)
 
         is_in_second_alignment = self.first_alignment_complete and not self.second_alignment_complete
         is_in_first_alignment = not self.first_alignment_complete
@@ -1660,7 +2491,7 @@ class OffboardControl(Node):
             # 检查是否超时
             if elapsed_first_align_time > self.first_align_maxtime:
                 if self.current_dropping_state[1] == DroppingState.IDLE and not self.Is_Finish_1st_Drop:
-                    self.drop_payload(1) # 启动第一次投水
+                    self.drop_payload(1, reason='first_alignment_timeout') # 启动第一次投水
                     self.is_drop_initiated_for_current_target = True
                     self.second_align_start_timestamp = None
 
@@ -1673,14 +2504,14 @@ class OffboardControl(Node):
 
                     ### MODIFIED ###
                     # 进入投放后等待状态，而不是直接重置
-                    self.is_final_aligning = False
+                    self._deactivate_final_alignment()
                     self.is_waiting_post_drop = True
                     self.post_drop_start_time = self.get_clock().now()
                     return
 
 
                 elif self.current_dropping_state[2] == DroppingState.IDLE and self.Is_Finish_1st_Drop and not self.Is_Finish_2nd_Drop:
-                    self.drop_payload(2) # 启动第二次投水
+                    self.drop_payload(2, reason='first_alignment_timeout') # 启动第二次投水
                     self.is_drop_initiated_for_current_target = True
                     self.second_align_start_timestamp = None
 
@@ -1693,7 +2524,7 @@ class OffboardControl(Node):
 
                     ### MODIFIED ###
                     # 进入投放后等待状态，而不是直接重置
-                    self.is_final_aligning = False
+                    self._deactivate_final_alignment()
                     self.is_waiting_post_drop = True
                     self.post_drop_start_time = self.get_clock().now()
 
@@ -1717,7 +2548,7 @@ class OffboardControl(Node):
             # 检查是否超时
             if elapsed_drop_time > self.second_align_maxtime:
                 if self.current_dropping_state[1] == DroppingState.IDLE and not self.Is_Finish_1st_Drop:
-                    self.drop_payload(1) # 启动第一次投水
+                    self.drop_payload(1, reason='second_alignment_timeout') # 启动第一次投水
                     self.is_drop_initiated_for_current_target = True
                     self.second_align_start_timestamp = None
 
@@ -1730,14 +2561,14 @@ class OffboardControl(Node):
 
                     ### MODIFIED ###
                     # 进入投放后等待状态，而不是直接重置
-                    self.is_final_aligning = False
+                    self._deactivate_final_alignment()
                     self.is_waiting_post_drop = True
                     self.post_drop_start_time = self.get_clock().now()
                     return
 
 
                 elif self.current_dropping_state[2] == DroppingState.IDLE and self.Is_Finish_1st_Drop and not self.Is_Finish_2nd_Drop:
-                    self.drop_payload(2) # 启动第二次投水
+                    self.drop_payload(2, reason='second_alignment_timeout') # 启动第二次投水
                     self.is_drop_initiated_for_current_target = True
                     self.second_align_start_timestamp = None
 
@@ -1750,7 +2581,7 @@ class OffboardControl(Node):
 
                     ### MODIFIED ###
                     # 进入投放后等待状态，而不是直接重置
-                    self.is_final_aligning = False
+                    self._deactivate_final_alignment()
                     self.is_waiting_post_drop = True
                     self.post_drop_start_time = self.get_clock().now()
 
@@ -1758,25 +2589,8 @@ class OffboardControl(Node):
 
 
         if has_active_anchor:
-            # 每条新观测只记录一次；控制循环使用固定的世界坐标锚点。
-            if (
-                alignment_data_valid
-                and self.target_observation_sequence
-                != self.last_logged_target_observation_sequence
-            ):
-                self.pixel_log_writer.writerow([
-                    time.time(),
-                    self.target_position.x,
-                    self.target_position.y,
-                    self.target_confidence,
-                    "second" if self.first_alignment_complete else "first",
-                ])
-                self.last_logged_target_observation_sequence = (
-                    self.target_observation_sequence
-                )
-
             target_anchor_ned = np.asarray(
-                self.target_anchor_tracker.anchor_ned,
+                snapshot.anchor_ned,
                 dtype=float,
             )
             error_ned = target_anchor_ned - p_dropper_in_world
@@ -1790,8 +2604,8 @@ class OffboardControl(Node):
             if self.log_counter % 25 == 0:
                 confidence_text = (
                     "legacy"
-                    if self.target_anchor_tracker.anchor_confidence is None
-                    else f"{self.target_anchor_tracker.anchor_confidence:.3f}"
+                    if snapshot.anchor_confidence is None
+                    else f"{snapshot.anchor_confidence:.3f}"
                 )
                 self.get_logger().info(
                     "追踪固定NED目标: (%.3f, %.3f), confidence=%s, fresh=%s"
@@ -1915,7 +2729,8 @@ class OffboardControl(Node):
             if self.first_alignment_complete and self.second_alignment_complete and not self.is_drop_initiated_for_current_target:
     # 只负责启动，不设置完成标志
                 if self.current_dropping_state[1] == DroppingState.IDLE and not self.Is_Finish_1st_Drop:
-                    self.drop_payload(1) # 启动第一次投水
+                    if not self._drop_aligned_payload(1):
+                        return
                     self.is_drop_initiated_for_current_target = True
                     self.second_align_start_timestamp = None
 
@@ -1929,7 +2744,7 @@ class OffboardControl(Node):
                     ### MODIFIED ###
                     # 进入投放后等待状态，而不是直接重置
                     self.reached_align_height = False
-                    self.is_final_aligning = False
+                    self._deactivate_final_alignment()
                     self.is_waiting_post_drop = True
                     self.post_drop_start_time = self.get_clock().now()
                     return
@@ -1937,7 +2752,8 @@ class OffboardControl(Node):
 
 
                 elif self.current_dropping_state[2] == DroppingState.IDLE and self.Is_Finish_1st_Drop and not self.Is_Finish_2nd_Drop:
-                    self.drop_payload(2) # 启动第二次投水
+                    if not self._drop_aligned_payload(2):
+                        return
                     self.is_drop_initiated_for_current_target = True
                     self.second_align_start_timestamp = None
 
@@ -1951,7 +2767,7 @@ class OffboardControl(Node):
                     ### MODIFIED ###
                     # 进入投放后等待状态，而不是直接重置
                     self.reached_align_height = False
-                    self.is_final_aligning = False
+                    self._deactivate_final_alignment()
                     self.is_waiting_post_drop = True
                     self.post_drop_start_time = self.get_clock().now()
 
@@ -2179,29 +2995,56 @@ class OffboardControl(Node):
     def control_timer_callback(self) -> None:
         """Callback function for the timer."""
         timer_start = self.get_clock().now()
+        self._capture_control_snapshot()
+        if self.handle_rtl_state():
+            self.offboard_heartbeat_enabled = False
+            return
 
-        # 模型加载和 USB 采集分别由视觉组、相机组负责。任务状态机只消费
-        # 完整快照，不能再同步等待这些耗时操作。
+        # The simulator owns stream-loss protection and RTL handoff.
         if not self._vision_ready_event.is_set():
             return
         with self._frame_lock:
-            has_frame = self.latest_frame is not None
-        if not has_frame:
+            frame_sample_ns = self.latest_frame_sample_ns
+        if frame_sample_ns is None:
             return
+        frame_age = (timer_start.nanoseconds - frame_sample_ns) / 1e9
+        if not -0.1 <= frame_age <= self.image_timeout_sec:
+            self.offboard_heartbeat_enabled = False
+            if self.vehicle_status.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD:
+                self.get_logger().error(
+                    f"Gazebo 图像时间异常或断流，样本年龄 {frame_age:.2f}s，切换到返航。",
+                    throttle_duration_sec=2,
+                )
+                self.mission_state = MissionState.REQUEST_RTL
+                self.request_rtl_once()
+            return
+        heading_bootstrap = self._sim_heading_bootstrap_active()
+        if heading_bootstrap:
+            pose_ready = self._pose_is_current(require_heading=False)
+        elif self.get_clock().ros_time_is_active or self.offboard_setpoint_counter == 0:
+            pose_ready = self._precision_pose_is_current()
+        else:
+            pose_ready = True
+        if not pose_ready:
+            self.get_logger().warn(
+                "等待同一采样时刻的有效PX4位置/姿态。",
+                throttle_duration_sec=2,
+            )
+            return
+        self.offboard_heartbeat_enabled = True
 
         # 更新日志计数器
         self.log_counter += 1
 
         #进入offboard前发布位置控制点
-        
-        if self.offboard_setpoint_counter < 10:
+
+        if (self.offboard_setpoint_counter < 100 and self.vehicle_status.nav_state != VehicleStatus.NAVIGATION_STATE_OFFBOARD):
             # ===== 新增：检查是否收到飞控数据 =====
-            if self.vehicle_status.nav_state == 0 and self.offboard_setpoint_counter == 0:
+            if self.vehicle_status.timestamp == 0 and self.offboard_setpoint_counter == 0:
                 self.get_logger().warn(
-                    "飞控状态尚未收到(nav_state=0)，"
-                    "请确认MicroXRCEAgent已正确启动且DDS桥接正常。"
+                    "尚未收到带有效时间戳的飞控状态，当前模式尚无法确认。"
                 )
-    
+
             self.publish_position_setpoint(
                 self.vehicle_local_position.x,
                 self.vehicle_local_position.y,
@@ -2210,8 +3053,10 @@ class OffboardControl(Node):
             self.engage_offboard_mode()
             if self.log_counter % 10 == 0:
                 self.get_logger().info(
-                    f"尝试切入offboard(第{self.offboard_setpoint_counter+1}次), "
-                    f"==============向前飞行距离{self.forward_x}m==================="
+                    f"已发送 Offboard 切换请求，等待飞控状态确认 "
+                    f"(启动后第{self.offboard_setpoint_counter+1}个控制周期，"
+                    f"当前 nav_state={self.vehicle_status.nav_state})；"
+                    f"计划向前飞行距离={self.forward_x}m"
                 )
 
         if self.vehicle_status.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD:
@@ -2238,7 +3083,8 @@ class OffboardControl(Node):
                     self.initial_x = self.vehicle_local_position.x
                     self.initial_y = self.vehicle_local_position.y
                     self.initial_z = self.vehicle_local_position.z
-                    self.init_yaw = self.vehicle_local_position.heading
+                    if not heading_bootstrap:
+                        self.init_yaw = self.vehicle_local_position.heading
                     self.get_logger().info(f"进入Offboard模式，锁定初始位置: x={self.initial_x:.2f}, y={self.initial_y:.2f}, z={self.initial_z:.2f}")
 
                 # 持续发布保持初始位置的指令
@@ -2255,14 +3101,19 @@ class OffboardControl(Node):
                 if self.initPositionChecker.is_stable():
                     self.is_ReadyToTakeoff = True
                     self.arm()
-                    self.initial_x = self.vehicle_local_position.x
-                    self.initial_y = self.vehicle_local_position.y
+                    if not heading_bootstrap:
+                        self.initial_x = self.vehicle_local_position.x
+                        self.initial_y = self.vehicle_local_position.y
+                        self.init_yaw = self.vehicle_local_position.heading
                     self.initial_z = self.vehicle_local_position.z
-                    self.init_yaw = self.vehicle_local_position.heading
                     self.takeoff_target_height = float(self.initial_z + self.takeoff_height)
                     self.get_logger().info(f"起飞基准高度: {self.initial_z:.2f} m, 目标起飞高度: {self.takeoff_target_height:.2f} m")
 
             if self.is_ReadyToTakeoff and not self.is_AtTakeoffHeight:
+                if heading_bootstrap and self.vehicle_status.arming_state != VehicleStatus.ARMING_STATE_ARMED:
+                    self.publish_position_setpoint(self.initial_x, self.initial_y, self.initial_z)
+                    self.offboard_setpoint_counter += 1
+                    return
                 if self.log_counter % 25 == 0:
                     self.get_logger().info("执行步骤2,上升到指定高度")
                 self.takeoff_relative()
@@ -2301,9 +3152,13 @@ class OffboardControl(Node):
                     self.drop_phase_start_time = self.get_clock().now()
 
                 elapsed_drop_time = (self.get_clock().now() - self.drop_phase_start_time).nanoseconds / 1e9
-                if elapsed_drop_time > self.drop_phase_timeout:
+                if (
+                    elapsed_drop_time > self.drop_phase_timeout
+                    and self.mission_state != MissionState.TIMEOUT_DROP
+                ):
                     # self.get_logger().warn(f"投放阶段整体超时（超过 {self.drop_phase_timeout} 秒），进入强制投放流程。")
                     # <<< 修改：不再直接投放，而是切换到专用状态 >>>
+                    self._deactivate_final_alignment()
                     self.mission_state = MissionState.TIMEOUT_DROP
                 #======启动投放区域计时模块========
 
@@ -2337,6 +3192,7 @@ class OffboardControl(Node):
 
                         if not self.mission_targets_ned:
                             self.get_logger().error("搜索结束但未规划任何有效目标！进入超时投放。")
+                            self._deactivate_final_alignment()
                             self.mission_state = MissionState.TIMEOUT_DROP
                         else:
                             # ==================== 启动平滑下降过程 ====================
@@ -2392,10 +3248,20 @@ class OffboardControl(Node):
                         return
                     # ================================================================
 
-                    # 检查是否所有规划的目标都已打击，或已用完两次投放机会
-                    if self.current_target_index >= len(self.mission_targets_ned) or self.visited_targets_count >= 2:
-                        self.get_logger().info("所有已规划的目标均已打击，或已完成两次投放。任务完成。")
-                        self.is_FinishDrop = True # 触发外部状态机进入 DROP_COMPLETE
+                    # 目标已经耗尽 / 已访问两次，但仍有载荷未投放时，先进入强制投放流程
+                    if (
+                        self.current_target_index >= len(self.mission_targets_ned)
+                        or self.visited_targets_count >= 2
+                    ):
+                        if self.Is_Finish_1st_Drop and self.Is_Finish_2nd_Drop:
+                            self.get_logger().info("所有载荷均已投放，投放任务完成。")
+                            self.is_FinishDrop = True
+                        else:
+                            self.get_logger().warn(
+                                "已无剩余可打击目标，但仍有未投放载荷，进入强制投放流程。"
+                            )
+                            self._deactivate_final_alignment()
+                            self.mission_state = MissionState.TIMEOUT_DROP
                         return
 
                     # 获取当前要打击的目标
@@ -2448,7 +3314,7 @@ class OffboardControl(Node):
                     # self.get_logger().info("正在执行超时强制投放流程...")
                     if not self.Is_Finish_1st_Drop and self.current_dropping_state[1] == DroppingState.IDLE:
                         self.get_logger().warn("强制启动第一个载荷的投放序列。")
-                        self.drop_payload(1)
+                        self.drop_payload(1, reason='mission_timeout')
                         self.timeout_drop_start_time = self.get_clock().now()
 
                     # 启动第二次强制投放 (如果第一个已完成且第二个还没开始)
@@ -2461,7 +3327,7 @@ class OffboardControl(Node):
                             elapsed_time = (self.get_clock().now() - self.timeout_drop_start_time).nanoseconds / 1e9
                             if elapsed_time > self.timeout_drop_delay:
                                 self.get_logger().warn("强制启动第二个载荷的投放序列。")
-                                self.drop_payload(2)
+                                self.drop_payload(2, reason='mission_timeout')
                             else:
                                 return
 
@@ -2483,7 +3349,7 @@ class OffboardControl(Node):
                             error_2_center_DropArea = math.sqrt((self.vehicle_local_position.x-self.DropArea_x)**2+(self.vehicle_local_position.y-self.DropArea_y)**2+(self.vehicle_local_position.z-self.takeoff_target_height)**2)
                             if error_2_center_DropArea < 0.5 :
                                 self.get_logger().info("已回到投放区中心")
-                                self.mission_state = MissionState.RETURN_TO_CENTER_DROPAREA
+                                self._enter_recon_transit()
                             else:
                                 return
                         else:
@@ -2533,7 +3399,7 @@ class OffboardControl(Node):
                 # 状态：RECON_AREA_SWITCH_TO_OFFBOARD
                 elif self.mission_state == MissionState.TRANSIT_TO_RECON_OFFBOARD:
                     self.get_logger().info("已成功切换回Offboard模式，开始侦察搜索。")
-                    self.mission_state = MissionState.RECON_SEARCH
+                    self._start_recon_search()
 
                 # 状态：RECON_SEARCH
                 elif self.mission_state == MissionState.RECON_SEARCH:
@@ -2654,33 +3520,31 @@ class OffboardControl(Node):
                             self.return_to_recon_center = True
                             self.get_logger().info("已经回到侦察区域中心")
                     else:
-                        self.return_to_launch()
-                        self.get_logger().info("所有任务阶段均已完成，RTL。")
+                        self.mission_state = MissionState.REQUEST_RTL
+                        self.offboard_heartbeat_enabled = False
+                        self.request_rtl_once()
+                        return
 
         else:
             # 只有在过了初始的切换阶段后才打印日志
             if self.offboard_setpoint_counter >= 10:
                 nav_state_names = {
-                    0: "未连接/未初始化",
-                    1: "MANUAL",
-                    2: "ALTCTL",
-                    3: "POSCTL",
-                    4: "AUTO_MISSION",
-                    5: "AUTO_LOITER",
-                    6: "AUTO_RTL",
-                    10: "ACRO",
-                    14: "OFFBOARD",
-                    17: "AUTO_TAKEOFF",
-                    18: "AUTO_LAND",
+                    value: name.removeprefix("NAVIGATION_STATE_")
+                    for name, value in vars(VehicleStatus).items()
+                    if name.startswith("NAVIGATION_STATE_")
+                    and name != "NAVIGATION_STATE_MAX"
                 }
                 state_name = nav_state_names.get(
                     self.vehicle_status.nav_state,
                     f"未知({self.vehicle_status.nav_state})"
                 )
                 self.get_logger().warn(
-                    f"无人机当前状态: {state_name}，不是预期的 Offboard 模式。"
-                    f"\n  提示: 如果状态为'未连接/未初始化'，说明DDS桥接有问题。"
-                    f"\n  请检查:(1)飞控是否上电 (2)FT232连接 (3)UXRCE_DDS_CFG参数。",
+                    f"当前飞控模式: {state_name} (nav_state={self.vehicle_status.nav_state})，"
+                    f"尚未处于 Offboard。"
+                    + ("仍在发送切换请求。" if self.offboard_setpoint_counter < 100
+                       else "已超过启动切换窗口，当前不再发送切换请求。")
+                    + ("尚未收到带有效时间戳的飞控状态，以上模式值可能是默认值。"
+                       if self.vehicle_status.timestamp == 0 else ""),
                     throttle_duration_sec=5
                 )
 
@@ -2690,6 +3554,56 @@ class OffboardControl(Node):
         elasped_timer_time = (self.get_clock().now() - timer_start).nanoseconds / 1e9
         if self.offboard_setpoint_counter % 150 == 0:
             self.get_logger().info(f"控制循环花费时间：{elasped_timer_time:.5f}s")
+
+    def _enter_recon_transit(self):
+        """Request one new tracking session without waiting for vision inference."""
+        with self._vision_result_lock:
+            if self.mission_state == MissionState.RETURN_TO_CENTER_DROPAREA:
+                return
+            self._deactivate_final_alignment()
+            self.vision_epoch += 1
+            self.latest_vision_info = []
+            self.latest_vision_frame_pose = None
+            self.latest_vision_frame_sequence = -1
+            self.latest_vision_mission_state = None
+            self.latest_annotated_frame = None
+            self.current_vision_info = []
+            self.recon_started_ns = None
+            self.mission_state = MissionState.RETURN_TO_CENTER_DROPAREA
+        self.get_logger().info("进入侦察转场：已请求清空广角历史帧并重置跟踪器。")
+
+    def _start_recon_search(self):
+        """Only accept camera frames captured after entering recon search."""
+        with self._vision_result_lock:
+            if self.mission_state == MissionState.RECON_SEARCH:
+                return
+            self.recon_started_ns = self.get_clock().now().nanoseconds
+            self.mission_state = MissionState.RECON_SEARCH
+
+    def _apply_pending_vision_reset(self):
+        """Run tracking resets exclusively from the vision callback group."""
+        with self._vision_result_lock:
+            requested_epoch = self.vision_epoch
+            if self.vision_reset_applied_epoch == requested_epoch:
+                return True
+
+        # Never hold the result lock while touching YOLO: control and heartbeat
+        # callbacks must remain free to run, even during a slow or failed reset.
+        try:
+            self.vision_controller.reset_tracking_state()
+        except Exception as exc:
+            self.get_logger().error(
+                f"侦察视觉状态重置失败，保留请求并等待重试：{exc}",
+                throttle_duration_sec=2,
+            )
+            return False
+
+        with self._vision_result_lock:
+            self.vision_reset_applied_epoch = requested_epoch
+            reset_is_current = self.vision_epoch == requested_epoch
+        if reset_is_current:
+            self.get_logger().info("广角历史帧和YOLO跟踪器已重置，等待新的侦察图像。")
+        return reset_is_current
 
     def _copy_latest_vision_result(self, expected_state):
         """Return one internally consistent vision result for the requested state."""
@@ -2721,117 +3635,120 @@ class OffboardControl(Node):
                 f"OpenCV窗口不可用，后续自动无头运行: {exc}"
             )
 
+
+
+
+
+
+
+
+
+
+
     def vision_timer_callback(self):
-        """Load the model and process only the newest unprocessed USB frame."""
-        timer_start = self.get_clock().now()
+        if not self._apply_pending_vision_reset():
+            return
         if not self._vision_ready_event.is_set():
             if self.vision_controller.load_model():
                 self.is_vision_ready = True
                 self._vision_ready_event.set()
                 self.get_logger().info("视觉系统准备就绪，开始执行任务逻辑。")
             else:
-                self.get_logger().error(
-                    "视觉系统初始化失败，节点将不执行任务。",
-                    throttle_duration_sec=2,
-                )
+                self.get_logger().error("视觉系统初始化失败。", throttle_duration_sec=2)
             return
 
-        # 帧、位姿、时间戳和序号必须在同一把锁内读取。
-        with self._frame_lock:
-            frame_sequence = self.latest_frame_sequence
-            if (
-                self.latest_frame is None
-                or frame_sequence == self.last_processed_frame_sequence
-            ):
+        with self._vision_result_lock:
+            state_at_start = self.mission_state
+            epoch_at_start = self.vision_epoch
+            recon_started_ns = self.recon_started_ns
+            if self.vision_reset_applied_epoch != epoch_at_start:
                 return
-            frame_to_process = self.latest_frame.copy()
-            frame_pose = (
-                dict(self.latest_frame_pose_snapshot)
-                if self.latest_frame_pose_snapshot is not None else None
-            )
-            self.last_processed_frame_sequence = frame_sequence
+        num_targets = 0
+        if state_at_start == MissionState.GLOBAL_SEARCH:
+            num_targets = 3
+        elif state_at_start == MissionState.RECON_SEARCH:
+            if recon_started_ns is None:
+                return
+            num_targets = 5
 
-        if frame_pose is None:
+        with self._state_lock:
+            context = self._pose_context_locked()
+        with self._frame_lock:
+            frames = tuple(reversed(self._widecam_frames))
+        now_ns = self.get_clock().now().nanoseconds
+        max_age_ns = int(min(self.image_timeout_sec, self.target_timeout_duration) * 1e9)
+        for candidate in frames:
+            if (
+                candidate.sequence <= self.last_processed_frame_sequence
+                or candidate.context != context
+                or not 0 <= now_ns - candidate.sample_ns <= max_age_ns
+            ):
+                continue
+            if state_at_start == MissionState.RECON_SEARCH and candidate.sample_ns < recon_started_ns:
+                continue
+            frame_pose = self._capture_widecam_pose_snapshot(candidate.sample_ns, context)
+            if frame_pose is not None:
+                break
+        else:
             return
-
-        # 推理可能比状态机慢，因此记录开始推理时的状态；状态已变化时丢弃结果。
-        mission_state_at_start = self.mission_state
-        num_targets_for_vision = 0
-        if mission_state_at_start == MissionState.GLOBAL_SEARCH:
-            num_targets_for_vision = 3
-        elif mission_state_at_start == MissionState.RECON_SEARCH:
-            num_targets_for_vision = 5
+        self.last_processed_frame_sequence = candidate.sequence
 
         initial_z = self.initial_z if self.initial_z is not None else 0.0
-        current_altitude = frame_pose['z'] - initial_z
-        vision_info, annotated_frame = self.vision_controller.process_frame(
-            frame_to_process,
-            current_altitude,
-            max_targets_to_confirm=num_targets_for_vision,
-            roll=frame_pose['roll'],
-            pitch=frame_pose['pitch'],
-        )
+        try:
+            vision_info, annotated_frame = self.vision_controller.process_frame(
+                candidate.frame.copy(), frame_pose['z'] - initial_z, max_targets_to_confirm=num_targets,
+                roll=frame_pose['roll'], pitch=frame_pose['pitch'],
+            )
+        finally:
+            self._apply_pending_vision_reset()
 
-        if self.mission_state != mission_state_at_start:
+        with self._state_lock:
+            if self._pose_context_locked() != context:
+                return
+        if not 0 <= self.get_clock().now().nanoseconds - candidate.sample_ns <= max_age_ns:
             return
 
-        cv2.putText(
-            annotated_frame,
-            f"State: {mission_state_at_start.name}",
-            (10, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
-            (255, 255, 255),
-            2,
-        )
-        cv2.putText(
-            annotated_frame,
-            f"Vision Targets: {num_targets_for_vision}",
-            (10, 60),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
-            (255, 255, 0),
-            2,
-        )
+        if self.show_video:
+            cv2.putText(annotated_frame, f"State: {state_at_start.name}", (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
+            cv2.putText(annotated_frame, f"Vision Targets: {num_targets}", (10, 60),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
+            evaluation = self.latest_drop_evaluation
+            if evaluation is not None:
+                status = evaluation['status']
+                error = evaluation['radial_error_m']
+                error_text = 'n/a' if error is None else f'{float(error):.3f}m'
+                color = (0, 255, 0) if status == 'HIT' else (0, 0, 255)
+                cv2.putText(annotated_frame, f"Last virtual drop: {status}, error={error_text}",
+                            (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
 
-        if num_targets_for_vision > 0:
-            vision_info_snapshot = [dict(target) for target in vision_info]
-            with self._vision_result_lock:
+        vision_info_snapshot = [dict(target) for target in vision_info]
+        with self._vision_result_lock:
+            if (
+                self.mission_state != state_at_start
+                or self.vision_epoch != epoch_at_start
+                or self.vision_reset_applied_epoch != epoch_at_start
+            ):
+                return
+            if num_targets > 0:
                 self.latest_vision_info = vision_info_snapshot
-                self.latest_vision_frame_pose = dict(frame_pose)
-                self.latest_vision_frame_sequence = frame_sequence
-                self.latest_vision_mission_state = mission_state_at_start
-                self.latest_annotated_frame = annotated_frame
+                self.latest_vision_frame_pose = frame_pose
+                self.latest_vision_frame_sequence = candidate.sequence
+                self.latest_vision_mission_state = state_at_start
+            self.latest_annotated_frame = annotated_frame
 
-            if mission_state_at_start == MissionState.GLOBAL_SEARCH:
-                with self._map_data_lock:
-                    if (
-                        self.global_map_accepting_samples
-                        and self.mission_state == MissionState.GLOBAL_SEARCH
-                    ):
-                        self._collect_global_search_map_sample(
-                            vision_info_snapshot,
-                            frame_pose,
-                        )
-        else:
-            with self._vision_result_lock:
-                self.latest_annotated_frame = annotated_frame
-
-        elasped_timer_time = (
-            self.get_clock().now() - timer_start
-        ).nanoseconds / 1e9
-        if self.offboard_setpoint_counter % 150 == 0:
-            self.get_logger().info(
-                f"视觉循环花费时间：{elasped_timer_time:.5f}"
-            )
-
+        if state_at_start == MissionState.GLOBAL_SEARCH:
+            with self._map_data_lock:
+                if self.global_map_accepting_samples and self.mission_state == state_at_start:
+                    self._collect_global_search_map_sample(vision_info_snapshot, frame_pose)
 
 def spin_control_node_safely(node: OffboardControl) -> None:
-    """Run ROS callbacks on four workers while keeping OpenCV GUI on main."""
-    executor = MultiThreadedExecutor(num_threads=4)
+    """Run mission callbacks and heartbeat on separate ROS executors."""
+    executor = MultiThreadedExecutor(num_threads=4, context=node.context)
     executor.add_node(node)
-    # ServoControl 是另一个 ROS Node；只有加入 executor 后它的订阅回调才会执行。
     executor.add_node(node.servo_control)
+    heartbeat_executor = SingleThreadedExecutor(context=node.context)
+    heartbeat_executor.add_node(node.heartbeat)
     executor_stop = threading.Event()
 
     def spin_executor():
@@ -2840,61 +3757,78 @@ def spin_control_node_safely(node: OffboardControl) -> None:
                 executor.spin_once(timeout_sec=0.1)
             except (ExternalShutdownException, ShutdownException):
                 break
-            except Exception as exc:
+            except Exception as e:
                 node.get_logger().error(
-                    "ROS回调发生异常，已记录并继续调度其他回调："
-                    f"{exc}\n{traceback.format_exc()}",
-                    throttle_duration_sec=2,
+                    "控制回调发生异常，已拦截并继续运行，避免控制节点被关闭："
+                    f"{e}\n{traceback.format_exc()}",
+                    throttle_duration_sec=2.0,
                 )
+
+    def spin_heartbeat():
+        try:
+            heartbeat_executor.spin()
+        except (ExternalShutdownException, ShutdownException):
+            pass
 
     executor_thread = threading.Thread(
         target=spin_executor,
         name='offboard-ros-executor',
         daemon=True,
     )
-    executor_thread.start()
+    heartbeat_thread = threading.Thread(
+        target=spin_heartbeat, name='offboard-heartbeat', daemon=True,
+    )
 
     try:
-        while rclpy.ok() and executor_thread.is_alive():
-            node.display_latest_annotated_frame()
+        heartbeat_thread.start()
+        executor_thread.start()
+        while rclpy.ok() and executor_thread.is_alive() and heartbeat_thread.is_alive():
+            if node.show_video:
+                node.display_latest_annotated_frame()
             time.sleep(0.01)
     finally:
+        node.offboard_heartbeat_enabled = False
         executor_stop.set()
+        heartbeat_executor.shutdown()
+        if heartbeat_thread.ident is not None:
+            heartbeat_thread.join()
+        heartbeat_executor.remove_node(node.heartbeat)
         executor.wake()
-        executor_thread.join(timeout=2.0)
+        if executor_thread.ident is not None:
+            executor_thread.join(timeout=2.0)
         executor.shutdown()
-        executor_thread.join(timeout=2.0)
-        executor.remove_node(node.servo_control)
+        if executor_thread.ident is not None:
+            executor_thread.join(timeout=2.0)
         executor.remove_node(node)
-
+        executor.remove_node(node.servo_control)
 
 def main(args=None) -> None:
-    print('Starting offboard control node...')
-    rclpy.init(args=args)
-
-    # 2. 设置我们自己的命令行参数解析器
-    parser = argparse.ArgumentParser(description="Offboard control script for PX4 drone mission.")
+    cli_args = sys.argv if args is None else [sys.argv[0], *args]
+    parser = argparse.ArgumentParser(description="Jetson mission controller for PX4 SITL")
+    try:
+        share_directory = get_package_share_directory('control')
+    except PackageNotFoundError:
+        share_directory = os.path.dirname(os.path.dirname(__file__))
+    default_weights_path = os.path.join(share_directory, 'models', '26n_0807_bright_needle.pt')
 
     # 添加你想通过命令行配置的参数
-    parser.add_argument('--model-path', type=str, default='/home/weights/8n_white_cylinder_detection_prime_anchor_fp16_20260708_122517.engine',
+    parser.add_argument('--model-path', type=str, default=default_weights_path,
                         help='Path to the object detection model file.')
-    parser.add_argument('--photo-path', type=str, default='/home/image_recodes',
+    parser.add_argument('--photo-path', type=str, default='~/image_recodes',
                         help='Base directory to save captured photos.')
-    parser.add_argument('--video-path', type=str, default='/home/video_recodes',
+    parser.add_argument('--video-path', type=str, default='~/video_recodes',
                         help='Base directory to save recorded mission videos.')
-    parser.add_argument('--camera-hint', type=str, default='imx577',
-                        help='Hint to find the camera device name (e.g., "USB", "C920").')
 
-    parser.add_argument('--takeoff-height', type=float, default=-2.1,
+    parser.add_argument('--takeoff-height', type=float, default=-2.8,
                         help='Takeoff height in meters (negative value for altitude).')
     parser.add_argument('--descent-height', type=float, default=1.0,
                         help='Descent height after first alignment in meters (positive value).')
 
-    parser.add_argument('--forward-x', type=float, default=32.5,
+    parser.add_argument('--forward-x', type=float, default=3,
                         help='Forward distance to fly to the drop area in meters.')
     parser.add_argument('--enable-smooth-transit', choices=('true', 'false'), default='false',
                         help='Use smooth setpoints for transit to drop and recon areas (default: false).')
-    parser.add_argument('--search-height', type=float, default=-5.0,
+    parser.add_argument('--search-height', type=float, default=-5.5,
                         help='Global search height in meters (negative value for altitude).')
 
     parser.add_argument('--align-maxstep', type=float, default=0.2,
@@ -2904,9 +3838,13 @@ def main(args=None) -> None:
     parser.add_argument('--target-confidence-window', type=float, default=4.0,
                         help='目标锚点候选观测的滚动时间窗（秒）。')
     parser.add_argument('--target-anchor-mode',
-                        choices=('max-confidence', 'top25'),
+                        choices=('max-confidence', 'top25', 'newest'),
                         default='max-confidence',
-                        help='目标锚点策略：单个最高置信度观测，或最高25%%观测的坐标中位数。')
+                        help='目标锚点策略：最高置信度、最高25%%坐标中位数，或最新达标观测。')
+    parser.add_argument('--newest-confidence-threshold', type=float, default=0.9,
+                        help='仅newest模式使用的置信度阈值，达到阈值才更新锚点（默认0.9）。')
+    parser.add_argument('--lock-enabled', choices=('true', 'false'), default='false',
+                        help='启用NED水平1米目标锁；生命周期复用目标置信度窗口（默认关闭）。')
     parser.add_argument('--target-anchor-hold-duration', type=float, default=2.5,
                         help='丢失新观测后仍朝固定世界目标移动的最长时间（秒）。')
     parser.add_argument('--target-pose-max-skew', type=float, default=0.20,
@@ -2992,7 +3930,7 @@ def main(args=None) -> None:
     parser.add_argument('--max-integral', type=float, default=0.2, # 这个值默认等于 align_maxstep
                         help='PID控制器 - 积分项的最大限制值 (防止积分饱和)。默认: 0.2.')
 
-    parser.add_argument('--tracking-buffer', type=int, default=30, help='Number of frames for tracking history.')
+    parser.add_argument('--tracking-buffer', type=int, default=25, help='Number of frames for tracking history.')
 
     parser.add_argument('--post-drop-delay', type=float, default=1.0,
                         help='每次投放后悬停等待的时间（秒）。')
@@ -3034,7 +3972,7 @@ def main(args=None) -> None:
     parser.add_argument('--recon-nav-threshold', type=float, default=0.5,
                         help='判断无人机到达侦察点的误差阈值（米）。')
 
-    parser.add_argument('--recon-forward-distance', type=float, default=2.0,
+    parser.add_argument('--recon-forward-distance', type=float, default=7.0,
                         help='投水完成后，在Offboard模式下向前飞行以到达侦察区的距离（米）。')
 
 
@@ -3046,10 +3984,43 @@ def main(args=None) -> None:
     parser.add_argument('--max-smoothing-duration', type=float, default=8.0,
                         help='Maximum duration (seconds) for any smooth move to cap long-distance travel time.')
 
-    # 3. 解析参数
+    parser.add_argument('--depthcam-zoffset', type=float, default=0.15,
+                        help='深度相机相对机体原点的下向偏移（FRD，米）。')
+    parser.add_argument('--dropper-xoffset', type=float, default=0.0,
+                        help='虚拟投放器相对机体原点的前向偏移（FRD，米）。')
+    parser.add_argument('--dropper-yoffset', type=float, default=0.0,
+                        help='虚拟投放器相对机体原点的右向偏移（FRD，米）。')
+    parser.add_argument('--dropper-zoffset', type=float, default=0.15,
+                        help='虚拟投放器相对机体原点的下向偏移（FRD，米）。')
+    parser.add_argument('--simulated-drop-evaluation', action=argparse.BooleanOptionalAction, default=True,
+                        help='Evaluate each release as a virtual ballistic payload in the simulator.')
+    parser.add_argument('--sim-drop-hit-radius', type=float, default=0.15,
+                        help='Maximum predicted impact error for a successful precise drop (m).')
+    parser.add_argument('--sim-drop-gravity', type=float, default=9.80665,
+                        help='Down-positive gravity for virtual payload propagation (m/s²).')
+    parser.add_argument('--sim-drop-wind-north', type=float, default=0.0,
+                        help='Constant northward virtual payload drift velocity (m/s).')
+    parser.add_argument('--sim-drop-wind-east', type=float, default=0.0,
+                        help='Constant eastward virtual payload drift velocity (m/s).')
+    parser.add_argument('--sim-drop-ground-z', type=float, default=None,
+                        help='Optional fixed local-NED impact-plane down coordinate; omit to use latest depth target.')
+    parser.add_argument('--sim-drop-target-max-age', type=float, default=1.2,
+                        help='Maximum age of the depth target measurement accepted at release (s).')
+    parser.add_argument('--drop-eval-log-dir', type=str, default='~/flylogs',
+                        help='Directory for CSV records of virtual payload releases.')
+    parser.add_argument('--image-timeout', type=float, default=3.0,
+                        help='仿真图像超过该时长未更新时才判定断流并触发安全处置（秒）。')
+
     # 使用 rclpy.utilities.remove_ros_args 来确保我们只解析自己的参数，
     # 这样可以安全地与 ROS2 的参数（如 --ros-args）一起使用。
-    custom_args = parser.parse_args(args=rclpy.utilities.remove_ros_args(args=sys.argv)[1:])
+    custom_args = parser.parse_args(args=remove_ros_args(args=cli_args)[1:])
+
+    for option, period in (
+        ('--timer-period', custom_args.timer_period),
+        ('--vision-timer-period', custom_args.vision_timer_period),
+    ):
+        if period is not None and (not math.isfinite(period) or period <= 0.0):
+            parser.error(f'{option} must be finite and positive')
 
     if not custom_args.headless and not opencv_gui_available():
         print(
@@ -3069,6 +4040,11 @@ def main(args=None) -> None:
         or custom_args.target_confidence_window <= 0.0
     ):
         parser.error('--target-confidence-window must be positive')
+    if custom_args.target_anchor_mode == 'newest' and (
+        not math.isfinite(custom_args.newest_confidence_threshold)
+        or not 0.0 <= custom_args.newest_confidence_threshold <= 1.0
+    ):
+        parser.error('--newest-confidence-threshold must be in [0, 1]')
     if (
         not math.isfinite(custom_args.target_anchor_hold_duration)
         or custom_args.target_anchor_hold_duration < 0.0
@@ -3117,6 +4093,15 @@ def main(args=None) -> None:
     if custom_args.widecam_max_pose_attitude_skew <= 0.0:
         parser.error('--widecam-max-pose-attitude-skew must be positive')
 
+    for option, value in (
+        ('--image-timeout', custom_args.image_timeout),
+        ('--sim-drop-hit-radius', custom_args.sim_drop_hit_radius),
+        ('--sim-drop-gravity', custom_args.sim_drop_gravity),
+        ('--sim-drop-target-max-age', custom_args.sim_drop_target_max_age),
+    ):
+        if not math.isfinite(value) or value <= 0.0:
+            parser.error(f'{option} must be finite and positive')
+
     TARGET_MAP = {
         1: "Left",
         2: "Middle",
@@ -3149,53 +4134,22 @@ def main(args=None) -> None:
     # 关键：用翻译好的字符串列表，覆盖掉原来的数字列表
     custom_args.target_order = translated_order_strings
 
-    # =================================================================
-    # ##########################################################################
-    # ################          新增的任务参数总览打印模块          ################
-    # ##########################################################################
-    print("\n================== 任务参数总览 ==================")
-    print(f"  - 模型文件: {custom_args.model_path}")
-    print(f"  - 目标投放顺序: {custom_args.target_order}")
-    print("------------------ 飞行参数 ------------------")
-    print(f"  - 计划向前飞行距离: {custom_args.forward_x} 米")
-    print(f"  - 预设起飞高度: {abs(custom_args.takeoff_height)} 米 (相对于初始位置)")
-    print(f"  - 全局搜索高度: {abs(custom_args.search_height)} 米 (相对于初始位置)")
-    print(f"  - 首次对准后下降: {custom_args.descent_height} 米")
-    print("------------------ 超时设置 ------------------")
-    print(f"  - 整体投放阶段超时: {custom_args.drop_phase_timeout} 秒")
-    print(f"  - 全局搜索阶段超时: {custom_args.search_timeout} 秒")
-    print(f"  - 首次对准阶段超时: {custom_args.first_align_maxtime} 秒")
-    print(f"  - 第二次对准阶段超时: {custom_args.second_align_maxtime} 秒")
-    print("------------------ 对准阈值 ------------------")
-    print(f"  - 首次对准稳定阈值: {custom_args.first_align_threshold} 米, 稳定时长: {custom_args.first_align_time_window} 秒")
-    print(f"  - 第二次对准稳定阈值: {custom_args.second_align_threshold} 米, 稳定时长: {custom_args.second_align_time_window} 秒")
-    print(f"  - 目标锚点策略: {custom_args.target_anchor_mode}, 时间窗口: {custom_args.target_confidence_window} 秒")
-    print("------------------ 模式设置 ------------------")
-    print(f"  - 视频录制: {'已启用' if custom_args.record_video else '已禁用'}")
-    print(f"  - 无头模式 (不显示GUI): {'是' if custom_args.headless else '否'}")
-    print("==================================================\n")
-    # ##########################################################################
+    if not os.path.isfile(os.path.expanduser(custom_args.model_path)):
+        parser.error(f"model file does not exist: {custom_args.model_path}")
+    custom_args.model_path = os.path.expanduser(custom_args.model_path)
+    rclpy.init(args=args)
 
-    print('Starting offboard control node with custom parameters...')
-
-    # 4. 将解析后的参数传入节点
-    offboard_control = OffboardControl(args=custom_args)
-
+    offboard_control = None
     try:
+        offboard_control = OffboardControl(args=custom_args)
         spin_control_node_safely(offboard_control)
-    except KeyboardInterrupt:
-        print("程序被用户中断 (Ctrl+C)")
+    except (KeyboardInterrupt, ExternalShutdownException, ShutdownException):
+        pass
     finally:
-        # 确保节点在退出时被正确销毁，从而触发我们的清理逻辑
-        try:
+        if offboard_control is not None:
             offboard_control.destroy_node()
-        finally:
-            offboard_control.servo_control.destroy_node()
-            if rclpy.ok():
-                rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
-    try:
-        main()
-    except Exception as e:
-        print(e)
+    main()

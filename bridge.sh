@@ -1,11 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-# 获取脚本所在目录
-SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="$SCRIPT_DIR/bridge_config.yaml"
-
-echo "配置文件路径: $CONFIG_FILE"
 
 # PX4 1.17 使用 Gazebo Harmonic（gz-msgs10/gz-transport13）。系统中原有的
 # ros_gz_bridge 是 Garden 版本（gz-msgs9/gz-transport12），它会在图像桥接时
@@ -21,7 +18,15 @@ if [[ ! -x "$HARMONIC_BRIDGE_BIN" || ! -f "$HARMONIC_BRIDGE_LIB" ]]; then
     echo "请安装 ros-humble-ros-gzharmonic-bridge，或将 ROS_GZ_HARMONIC_PREFIX 指向其安装前缀。" >&2
     exit 1
 fi
+if [[ ! -r "$CONFIG_FILE" ]]; then
+    printf '错误：无法读取桥接配置 %s\n' "$CONFIG_FILE" >&2
+    exit 1
+fi
+if [[ "${1:-}" = --check ]]; then
+    exit 0
+fi
 
 export LD_LIBRARY_PATH="$HARMONIC_BRIDGE_PREFIX/opt/ros/humble/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+echo "配置文件路径: $CONFIG_FILE"
 echo "使用 Harmonic ros_gz_bridge: $HARMONIC_BRIDGE_BIN"
 exec "$HARMONIC_BRIDGE_BIN" --ros-args -p config_file:="$CONFIG_FILE"

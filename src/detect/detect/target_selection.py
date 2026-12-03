@@ -85,6 +85,35 @@ def image_timestamps_within_skew(
     )
 
 
+def source_stamp_nanoseconds(stamp):
+    """Return the exact source time for a positive, canonical ROS stamp."""
+    if stamp.sec < 0 or not (0 <= stamp.nanosec < 1_000_000_000):
+        return None
+    return stamp.sec * 1_000_000_000 + stamp.nanosec or None
+
+
+def gazebo_image_pair_error(
+    stamps_ns, now_ns, max_age_ns, max_skew_ns, previous_stamps_ns=None,
+):
+    """Validate a Gazebo RGB/depth pair against the current simulation clock."""
+    if now_ns <= 0:
+        return 'waiting for a positive simulation clock'
+    color_ns, depth_ns = stamps_ns
+    if color_ns is None or depth_ns is None:
+        return 'RGB or depth timestamp is zero or invalid'
+    if max(color_ns, depth_ns) > now_ns:
+        return 'RGB or depth timestamp is in the future'
+    if now_ns - min(color_ns, depth_ns) > max_age_ns:
+        return 'RGB or depth frame is stale'
+    if abs(color_ns - depth_ns) > max_skew_ns:
+        return 'RGB/depth timestamps exceed synchronization tolerance'
+    if previous_stamps_ns is not None:
+        previous_color_ns, previous_depth_ns = previous_stamps_ns
+        if color_ns <= previous_color_ns or depth_ns <= previous_depth_ns:
+            return 'RGB or depth timestamp does not advance'
+    return None
+
+
 def align_depth_to_color(
     depth_image_m,
     depth_intrinsics,
@@ -205,17 +234,19 @@ def align_depth_to_color(
     return aligned_depth
 
 
-def choose_highest_confidence_candidate(candidates, allow_outside_roi=True):
+def choose_highest_confidence_candidate(
+    candidates, allow_outside_roi=True, *, required_class_id=None, prefer_roi=True,
+):
     """
     Choose one finite, depth-valid candidate from the current frame.
 
     Confidence is the primary ordering key.  Exact confidence ties prefer a
-    target inside the central ROI and then the target nearest the image centre.
-    This keeps ROI behaviour as a tie-breaker without preventing reacquisition
-    after wind or tracking error moves the target outside the ROI.
+    target inside the central ROI when enabled, then the nearest image centre.
     """
     eligible = []
     for candidate in candidates:
+        if required_class_id is not None and candidate.get('class_id') != required_class_id:
+            continue
         confidence = candidate.get("confidence")
         depth_m = candidate.get("depth_m")
         if not (
@@ -235,7 +266,7 @@ def choose_highest_confidence_candidate(candidates, allow_outside_roi=True):
         eligible,
         key=lambda candidate: (
             candidate["confidence"],
-            bool(candidate.get("in_roi", False)),
+            prefer_roi and bool(candidate.get("in_roi", False)),
             -float(candidate.get("center_distance_sq", math.inf)),
         ),
     )

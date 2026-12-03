@@ -20,3 +20,10 @@
     gz_type_name: "gz.msgs.Image"
     ros_type_name: "sensor_msgs/msg/Image"
     direction: GZ_TO_ROS
+
+-   # 供启用 use_sim_time 的节点共用 Gazebo 仿真时钟
+    gz_topic_name: "/clock"
+    ros_topic_name: "/clock"
+    gz_type_name: "gz.msgs.Clock"
+    ros_type_name: "rosgraph_msgs/msg/Clock"
+    direction: GZ_TO_ROS
